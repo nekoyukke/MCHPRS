@@ -1,3 +1,61 @@
+# MCHPRS fork — Redpiler 部品抽象化 (component abstraction)
+
+> これは [MCHPR/MCHPRS](https://github.com/MCHPR/MCHPRS) の fork で、
+> Redpiler に「部品の形ではなく振る舞いで同一視して LUT 等に置換する」
+> 抽象化を追加する実験プロジェクトです。元の README は下にそのまま残してあります。
+>
+> This is a fork of MCHPRS experimenting with semantic component abstraction
+> in Redpiler: replacing subcircuits by lookup tables / formulas based on
+> their behavior, not their exact shape. The original README follows below.
+
+## なぜ
+
+Redpiler の最適化は部品グラフの局所整理が中心で、形が少し変わると
+畳み込みが死にます。例えば旧 AnalogRepeaters パスは完全形のアナログ
+リピーター（リピーター15個・距離0〜14）しか畳めず、1個欠けたり
+分岐タップがあると全部残りました（不正確として削除済み）。
+
+この fork では、1入力の部品は信号強度16通りしかないことを使い、
+振る舞いを16エントリ表にして置換します。一部欠け・分岐込みで畳めます。
+
+## 実装済み
+
+- **AnalogLut1**：1入力16エントリ・遅延1rtの LUT ノード。
+  リピーター層を振る舞いで畳む抽象化パス（`analog-lut`、optimize 有効時）。
+  短パルス延長・ノッチ吸収・過渡貢献まで仮想リピーター群で再現。
+  出力強度は丸めず正確に保持。
+- **AnalogLut2 / AnalogFormula**：2入力 LUT（256エントリ）と式フィット。
+  `min(a+b,15)`、`max(a-b,0)`、min/max、bitwise 論理演算、比較など10種を
+  256通り全一致で判定し、合えば式評価、合わなければ表。
+  同一シンクへ入る LUT1 ペアの合併パス付き。
+- **型分割（signal types）**：信号強度0〜15の分割として型を定義。
+  例 `Bool := [0] | [1:15]`、`4NumSys := [0:3] | [4:7] | [8:11] | [12:15]`。
+  `Any`（任意の値）と `Empty`（値が存在しない）を区別。
+  設定ファイル読み込み、schematic Metadata への型定義埋め込み
+  （設定ファイルで上書き可）、看板マーカー `in:<名前>:<型>` / `out:<名前>:<型>`。
+- **LoopMemory**：delay-1 リピーター環を検出し、タップを読み取りポート化。
+  tick 世代から遅延評価し、パターンのラン境界でのみ起床する。
+
+## 制限・残課題
+
+- tick 優先順位は近似（同一 tick 内の途中出力は下流に露出しない）。
+  畳んだブロック状態は復元されない（既存 optimize の警告範囲内）。
+- 等価性の基準は Redpiler の意味論（バニラではない）。
+- a+b 回路コーンそのものの検出、マーカー→ポートノード対応付け、
+  サーバ設定への型 config 配線は未接続。
+- ループメモリの書き込みポート、コンパレータ型ループは未実装。
+- n層の1ノード合成には `delay: n`＋保留出力キューが必要（現状 delay=1 固定。
+  n層自体はパス反復で層ごとに畳め、遅延 n rt は保存される）。
+
+## テスト
+
+```shell
+cargo test -p mchprs_redpiler -p mchprs_schematic
+cargo run -p rilc -- test crates/redpiler/ril_tests
+```
+
+---
+
 # Minecraft High-Performance Redstone Server
 
 [![Build Status](https://github.com/MCHPR/MCHPRS/actions/workflows/build.yml/badge.svg)](https://github.com/MCHPR/MCHPRS/actions/workflows/build.yml)
