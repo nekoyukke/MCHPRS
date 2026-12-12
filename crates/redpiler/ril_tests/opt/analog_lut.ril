@@ -13,5 +13,22 @@ circuit @partial_input {
 test(@partial_input) circuit @partial {
   %source = comparator compare, none, false, 9, [], []
   %sink = comparator compare, none, false, 8, [%5:0], []
-  %5 = analog_lut1 8, [0, 1, 1, 1, 1, 1, 1, 1, 8, 8, 8, 8, 8, 8, 8, 15], [%source:0]
+  %5 = analog_lut1 8, [0, 1, 1, 1, 1, 1, 1, 1, 8, 8, 8, 8, 8, 8, 8, 15], [1, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 15], [%source:0]
+}
+
+# Two one-input LUTs feeding the same sink merge into a two-input LUT,
+# keeping both contribution banks.
+circuit @merge_input {
+  %a = comparator compare, none, false, 9, [], []
+  %b = comparator compare, none, false, 5, [], []
+  %sink = comparator compare, none, false, 9, [%lut_a:0, %lut_b:0], []
+  %lut_a = analog_lut1 9, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [%a:0]
+  %lut_b = analog_lut1 5, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [%b:0]
+}
+
+test(@merge_input) circuit @merge {
+  %a = comparator compare, none, false, 9, [], []
+  %b = comparator compare, none, false, 5, [], []
+  %sink = comparator compare, none, false, 9, [%5:0], []
+  %5 = analog_lut2 9, contrib, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [%a:0], [%b:0]
 }

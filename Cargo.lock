@@ -1417,6 +1417,7 @@ dependencies = [
  "hematite-nbt",
  "itertools",
  "mchprs_blocks",
+ "mchprs_text",
  "mchprs_world",
  "regex",
  "rustc-hash",

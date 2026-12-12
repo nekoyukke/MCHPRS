@@ -46,7 +46,10 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
         // link weights, and a LUT's exact input strength matters.
         if matches!(
             node.ty,
-            NodeType::Comparator { .. } | NodeType::AnalogLut1 { .. }
+            NodeType::Comparator { .. }
+                | NodeType::AnalogLut1 { .. }
+                | NodeType::AnalogLut2 { .. }
+                | NodeType::LoopMemory { .. }
         ) || !node.is_removable()
         {
             continue;
@@ -65,7 +68,10 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
         // link weight cannot be ignored when merging their outputs.
         if matches!(
             graph[source].ty,
-            NodeType::Comparator { .. } | NodeType::AnalogLut1 { .. }
+            NodeType::Comparator { .. }
+                | NodeType::AnalogLut1 { .. }
+                | NodeType::AnalogLut2 { .. }
+                | NodeType::LoopMemory { .. }
         ) {
             continue;
         }

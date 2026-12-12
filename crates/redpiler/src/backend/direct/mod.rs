@@ -15,7 +15,7 @@ use mchprs_blocks::blocks::{Block, ComparatorMode, Instrument};
 use mchprs_blocks::BlockPos;
 use mchprs_redstone::{bool_to_ss, noteblock};
 use mchprs_world::{TickEntry, TickPriority, World};
-use node::{Node, NodeId, NodeType, Nodes};
+use node::{Lut2State, LutState, LutStates, Node, NodeId, NodeType, Nodes};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::fmt::Write;
@@ -124,8 +124,12 @@ pub struct DirectBackend {
     pos_map: FxHashMap<BlockPos, NodeId>,
     scheduler: TickScheduler,
     noteblock_info: Vec<NoteBlockInfo>,
-    /// Deduplicated tables for `NodeType::AnalogLut1` nodes.
-    lut_tables: Vec<[u8; 16]>,
+    /// Per-node state for LUT nodes.
+    lut_states: LutStates,
+    /// Tick generation, incremented at the start of every `tick`. Used by
+    /// `LutState` to tell thresholds due later in the current tick from
+    /// thresholds due at the next tick.
+    tick_gen: u32,
 }
 
 impl DirectBackend {
@@ -169,7 +173,9 @@ impl DirectBackend {
             update::update_node(
                 &mut self.scheduler,
                 &mut self.noteblock_info,
-                &self.lut_tables,
+                &mut self.lut_states.lut1,
+                &mut self.lut_states.lut2,
+                self.tick_gen,
                 &mut self.nodes,
                 update,
             );
@@ -210,7 +216,8 @@ impl JITBackend for DirectBackend {
         self.forward_links.clear();
         self.pos_map.clear();
         self.noteblock_info.clear();
-        self.lut_tables.clear();
+        self.lut_states = LutStates::default();
+        self.tick_gen = 0;
     }
 
     fn on_use_block(&mut self, pos: BlockPos) {
@@ -243,6 +250,7 @@ impl JITBackend for DirectBackend {
     }
 
     fn tick(&mut self) {
+        self.tick_gen = self.tick_gen.wrapping_add(1);
         let mut queues = self.scheduler.queues_this_tick();
 
         queues.drain_each(|node_id| {
@@ -389,6 +397,8 @@ impl fmt::Display for DirectBackend {
                 NodeType::Constant => format!("Constant({})", node.output_power),
                 NodeType::NoteBlock { .. } => "NoteBlock".to_string(),
                 NodeType::AnalogLut1 { lut_id } => format!("AnalogLut1({})", lut_id),
+                NodeType::AnalogLut2 { lut_id } => format!("AnalogLut2({})", lut_id),
+                NodeType::LoopMemory { loop_id } => format!("LoopMemory({})", loop_id),
             };
             let pos = if !self.blocks[id].is_empty() {
                 let mut string = String::new();
@@ -437,8 +447,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn analog_lut1_ticks_with_exact_output_strength() {
+    /// Build source -> AnalogLut1 -> lamp, where the LUT abstracts the
+    /// repeater layer with the given (input weight, output weight)
+    /// contributions. Returns (backend, source, lut, lamp).
+    fn lut_backend(contributions: &[(u8, u8)]) -> (DirectBackend, NodeId, NodeId, NodeId) {
+        let mut per_threshold = [0u8; 15];
+        for (a, b) in contributions {
+            let contribution = &mut per_threshold[*a as usize];
+            *contribution = (*contribution).max(15 - b);
+        }
+        let table: [u8; 16] =
+            core::array::from_fn(|x| per_threshold.iter().take(x).copied().max().unwrap_or(0));
         let mut graph = CompileGraph::default();
         let source = graph.add_node(compile_node(
             CompileNodeType::Comparator {
@@ -450,7 +469,8 @@ mod tests {
         ));
         let lut = graph.add_node(compile_node(
             CompileNodeType::AnalogLut1 {
-                table: core::array::from_fn(|x| x as u8),
+                table,
+                contributions: per_threshold,
             },
             NodeState::comparator(false, 0),
         ));
@@ -469,10 +489,21 @@ mod tests {
             &CompilerOptions::default(),
             Arc::new(TaskMonitor::default()),
         );
+        let ids = (
+            backend.nodes.get(0),
+            backend.nodes.get(1),
+            backend.nodes.get(2),
+        );
+        (backend, ids.0, ids.1, ids.2)
+    }
 
-        let source_id = backend.nodes.get(0);
-        let lut_id = backend.nodes.get(1);
-        let lamp_id = backend.nodes.get(2);
+    fn identity_contributions() -> Vec<(u8, u8)> {
+        (0..15u8).map(|d| (d, 14 - d)).collect()
+    }
+
+    #[test]
+    fn analog_lut1_ticks_with_exact_output_strength() {
+        let (mut backend, source_id, lut_id, lamp_id) = lut_backend(&identity_contributions());
 
         // Source rises to 9; the LUT must follow one tick later with the
         // exact strength, lighting the lamp.
@@ -486,5 +517,216 @@ mod tests {
         backend.set_node(source_id, false, 0);
         backend.tick();
         assert_eq!(backend.nodes[lut_id].output_power, 0);
+    }
+
+    #[test]
+    fn analog_lut1_extends_short_pulses() {
+        let (mut backend, source_id, lut_id, _) = lut_backend(&identity_contributions());
+
+        // A pulse that disappears before the tick is extended to a full
+        // tick at the pulsed strength, like a repeater layer would.
+        backend.set_node(source_id, true, 9);
+        backend.set_node(source_id, false, 0);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 9);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 0);
+    }
+
+    #[test]
+    fn analog_lut1_swallows_short_notches_and_tracks_stepwise_rises() {
+        let (mut backend, source_id, lut_id, _) = lut_backend(&identity_contributions());
+
+        // Stepwise rise within one tick interval: each threshold notices
+        // its own crossing, so the output reaches 15 in one tick rather
+        // than latching the first step.
+        backend.set_node(source_id, true, 5);
+        backend.set_node(source_id, true, 15);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 15);
+
+        // A notch that recovers before the tick is swallowed.
+        backend.set_node(source_id, false, 0);
+        backend.set_node(source_id, true, 15);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 15);
+    }
+
+    #[test]
+    fn analog_lut1_matches_repeater_layer_over_random_sequences() {
+        // Includes dominated contributions (threshold 9 -> 2 and
+        // threshold 12 -> 3, under the record threshold 1 -> 11), which
+        // only show up during transients.
+        let contributions: Vec<(u8, u8)> = vec![(9, 13), (12, 12), (1, 4), (1, 7), (5, 9)];
+        let (mut backend, source_id, lut_id, _) = lut_backend(&contributions);
+
+        // Direct simulation of the original repeater layer. Updates are
+        // applied between ticks, several per tick interval.
+        struct Repeater {
+            input_weight: u8,
+            contribution: u8,
+            powered: bool,
+            pending: bool,
+        }
+        let mut layer: Vec<Repeater> = contributions
+            .iter()
+            .map(|(a, b)| Repeater {
+                input_weight: *a,
+                contribution: 15 - b,
+                powered: false,
+                pending: false,
+            })
+            .collect();
+        let layer_output = |layer: &[Repeater]| {
+            layer
+                .iter()
+                .filter(|r| r.powered)
+                .map(|r| r.contribution)
+                .max()
+                .unwrap_or(0)
+        };
+
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        let mut x = 0u8;
+        for _ in 0..10_000 {
+            for _ in 0..(next() % 4) {
+                x = (next() % 16) as u8;
+                backend.set_node(source_id, x > 0, x);
+                for repeater in &mut layer {
+                    if !repeater.pending && (x > repeater.input_weight) != repeater.powered {
+                        repeater.pending = true;
+                    }
+                }
+                assert_eq!(backend.nodes[lut_id].output_power, layer_output(&layer));
+            }
+            backend.tick();
+            for repeater in &mut layer {
+                if repeater.pending {
+                    repeater.pending = false;
+                    if repeater.powered {
+                        if x <= repeater.input_weight {
+                            repeater.powered = false;
+                        }
+                    } else {
+                        repeater.powered = true;
+                        if x <= repeater.input_weight {
+                            // Pulse extension: tick again next tick.
+                            repeater.pending = true;
+                        }
+                    }
+                }
+            }
+            assert_eq!(backend.nodes[lut_id].output_power, layer_output(&layer));
+        }
+    }
+
+    #[test]
+    fn lut_state_defers_thresholds_noticed_during_a_tick() {
+        // Identity contributions: threshold a contributes a + 1.
+        let contributions: [u8; 15] = core::array::from_fn(|a| a as u8 + 1);
+        let mut state = LutState::new(0, contributions, 0);
+
+        // Between ticks (generation 0), a rise to 5 schedules generation 1.
+        assert!(state.update(5, 0).is_some());
+        // During generation 1, before the entry fires, a further rise to
+        // 15 is noticed: thresholds above 5 are due at generation 2, not
+        // at the entry firing now.
+        assert!(state.update(15, 1).is_none());
+        let (output, schedule) = state.tick(15, 1).unwrap();
+        assert_eq!(output, 5);
+        assert!(schedule.is_some());
+        let (output, schedule) = state.tick(15, 2).unwrap();
+        assert_eq!(output, 15);
+        assert!(schedule.is_none());
+    }
+    #[test]
+    fn analog_lut2_formula_adds_with_pulse_extension() {
+        use crate::analog_formula::AnalogFormula;
+        let mut graph = CompileGraph::default();
+        let source_a = graph.add_node(compile_node(
+            CompileNodeType::Comparator {
+                mode: ComparatorMode::Compare,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(false, 0),
+        ));
+        let source_b = graph.add_node(compile_node(
+            CompileNodeType::Comparator {
+                mode: ComparatorMode::Compare,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(false, 0),
+        ));
+        let lut = graph.add_node(compile_node(
+            CompileNodeType::analog_lut2_formula(AnalogFormula::AddCap),
+            NodeState::comparator(false, 0),
+        ));
+        graph.add_edge(source_a, lut, CompileLink::default(0));
+        graph.add_edge(source_b, lut, CompileLink::side(0));
+
+        let mut backend = DirectBackend::default();
+        compile::compile(
+            &mut backend,
+            graph,
+            Vec::new(),
+            &CompilerOptions::default(),
+            Arc::new(TaskMonitor::default()),
+        );
+        let a_id = backend.nodes.get(0);
+        let b_id = backend.nodes.get(1);
+        let lut_id = backend.nodes.get(2);
+
+        // a + b, capped at 15, one tick later.
+        backend.set_node(a_id, true, 9);
+        backend.set_node(b_id, true, 5);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 14);
+
+        // A short pulse on a is extended per level: a briefly rises to
+        // 15 and falls back to 9 before the tick, so the sum saturates
+        // for one tick and then returns to 14.
+        backend.set_node(a_id, true, 15);
+        backend.set_node(a_id, true, 9);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 15);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 14);
+    }
+    #[test]
+    fn loop_memory_rotates_lazily() {
+        let mut graph = CompileGraph::default();
+        let loop_node = graph.add_node(compile_node(
+            CompileNodeType::LoopMemory {
+                slots: vec![true, false, false, true].into_boxed_slice(),
+                offset: 0,
+            },
+            NodeState::comparator(true, 15),
+        ));
+        let lamp = graph.add_node(compile_node(CompileNodeType::Lamp, NodeState::simple(true)));
+        graph.add_edge(loop_node, lamp, CompileLink::default(0));
+
+        let mut backend = DirectBackend::default();
+        compile::compile(
+            &mut backend,
+            graph,
+            Vec::new(),
+            &CompilerOptions::default(),
+            Arc::new(TaskMonitor::default()),
+        );
+        let loop_id = backend.nodes.get(0);
+        // Pattern at offset 0 over generations: 1,1,0,0,1,1,0,0,...
+        // (slots[(0 - gen) mod 4]).
+        let expected = [15, 15, 0, 0, 15, 15, 0, 0, 15];
+        assert_eq!(backend.nodes[loop_id].output_power, expected[0]);
+        for want in &expected[1..] {
+            backend.tick();
+            assert_eq!(backend.nodes[loop_id].output_power, *want);
+        }
     }
 }

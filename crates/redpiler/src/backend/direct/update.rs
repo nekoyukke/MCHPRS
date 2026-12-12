@@ -7,7 +7,9 @@ use super::*;
 pub(super) fn update_node(
     scheduler: &mut TickScheduler,
     noteblock_info: &mut [NoteBlockInfo],
-    lut_tables: &[[u8; 16]],
+    lut_states: &mut [LutState],
+    lut2_states: &mut [Lut2State],
+    tick_gen: u32,
     nodes: &mut Nodes,
     node_id: NodeId,
 ) {
@@ -104,20 +106,19 @@ pub(super) fn update_node(
             }
         }
         NodeType::AnalogLut1 { lut_id } => {
-            if node.pending_tick {
-                return;
-            }
+            // Unlike a single repeater, updates are not ignored while a
+            // tick is pending: each virtual repeater threshold that is
+            // not itself pending still notices crossings, exactly like
+            // the individual repeaters of the original layer.
             let (input_power, _) = get_all_input(node);
-            let output_power = lut_tables[lut_id as usize][input_power as usize];
-            if output_power != node.output_power {
-                // The repeater layer this replaces used High priority when
-                // powering and Higher when depowering (facing_diode repeaters
-                // are not folded). Mirror that as closely as a single node can.
-                let priority = if output_power < node.output_power {
-                    TickPriority::Higher
-                } else {
-                    TickPriority::High
-                };
+            if let Some(priority) = lut_states[lut_id as usize].update(input_power, tick_gen) {
+                schedule_tick(scheduler, node_id, node, 1, priority);
+            }
+        }
+        NodeType::AnalogLut2 { lut_id } => {
+            let (input_a, input_b) = get_all_input(node);
+            if let Some(priority) = lut2_states[lut_id as usize].update(input_a, input_b, tick_gen)
+            {
                 schedule_tick(scheduler, node_id, node, 1, priority);
             }
         }

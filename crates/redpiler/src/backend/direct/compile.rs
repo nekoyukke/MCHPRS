@@ -8,7 +8,10 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use tracing::trace;
 
-use super::node::{ForwardLink, Node, NodeId, NodeInput, NodeType, Nodes, NonMaxU8};
+use super::node::{
+    ForwardLink, LoopState, Lut2State, LutState, LutStates, Node, NodeId, NodeInput, NodeType,
+    Nodes, NonMaxU8,
+};
 use super::{DirectBackend, NoteBlockInfo};
 
 #[derive(Debug, Default)]
@@ -25,7 +28,7 @@ fn compile_node(
     nodes_len: usize,
     nodes_map: &FxHashMap<NodeIdx, usize>,
     noteblock_info: &mut Vec<NoteBlockInfo>,
-    lut_tables: &mut Vec<[u8; 16]>,
+    lut_states: &mut LutStates,
     forward_links: &mut ForwardLinks,
     stats: &mut FinalGraphStats,
 ) -> Node {
@@ -37,6 +40,8 @@ fn compile_node(
     let mut side_input_count = 0;
 
     let mut default_inputs = NodeInput { ss_counts: [0; 16] };
+    let mut default_input_power = 0u8;
+    let mut side_input_power = 0u8;
     let mut side_inputs = NodeInput { ss_counts: [0; 16] };
     for edge in graph.edges(node_idx, Direction::Incoming) {
         let weight = edge.weight();
@@ -52,6 +57,7 @@ fn compile_node(
                     );
                 }
                 default_input_count += 1;
+                default_input_power = default_input_power.max(ss);
                 default_inputs.ss_counts[ss as usize] += 1;
             }
             LinkType::Side => {
@@ -59,6 +65,7 @@ fn compile_node(
                     panic!("Exceeded the maximum number of side inputs {}", MAX_INPUTS);
                 }
                 side_input_count += 1;
+                side_input_power = side_input_power.max(ss);
                 side_inputs.ss_counts[ss as usize] += 1;
             }
         }
@@ -130,17 +137,43 @@ fn compile_node(
             });
             NodeType::NoteBlock { noteblock_id }
         }
-        CNodeType::AnalogLut1 { table } => {
-            // Deduplicate identical tables so repeated abstractions share storage.
-            let lut_id = match lut_tables.iter().position(|t| t == table) {
-                Some(id) => id,
-                None => {
-                    lut_tables.push(*table);
-                    lut_tables.len() - 1
-                }
-            };
+        CNodeType::AnalogLut1 {
+            table,
+            contributions,
+        } => {
+            // Each LUT node gets its own virtual repeater state, seeded
+            // from the current input so powered thresholds match the
+            // layer it replaced.
+            let lut_id = lut_states.lut1.len();
+            lut_states
+                .lut1
+                .push(LutState::new(table[0], *contributions, default_input_power));
             NodeType::AnalogLut1 {
-                lut_id: lut_id.try_into().expect("too many distinct LUT tables"),
+                lut_id: lut_id.try_into().expect("too many LUT nodes"),
+            }
+        }
+        CNodeType::AnalogLut2 {
+            table,
+            contributions,
+        } => {
+            let lut_id = lut_states.lut2.len();
+            lut_states.lut2.push(Lut2State::new(
+                table,
+                *contributions,
+                default_input_power,
+                side_input_power,
+            ));
+            NodeType::AnalogLut2 {
+                lut_id: lut_id.try_into().expect("too many LUT nodes"),
+            }
+        }
+        CNodeType::LoopMemory { slots, offset } => {
+            let loop_id = lut_states.loops.len();
+            lut_states
+                .loops
+                .push(LoopState::new(slots.clone(), *offset, nodes_map[&node_idx]));
+            NodeType::LoopMemory {
+                loop_id: loop_id.try_into().expect("too many loop memory nodes"),
             }
         }
     };
@@ -184,7 +217,7 @@ pub fn compile(
                 nodes_len,
                 &nodes_map,
                 &mut backend.noteblock_info,
-                &mut backend.lut_tables,
+                &mut backend.lut_states,
                 &mut backend.forward_links,
                 &mut stats,
             )
@@ -204,6 +237,15 @@ pub fn compile(
         })
         .collect();
     backend.nodes = Nodes::new(nodes);
+
+    // Loop memory read ports wake at their next run boundary.
+    for loop_state in &backend.lut_states.loops {
+        if let Some((delay, priority)) = loop_state.next_wakeup(0) {
+            let node_id = backend.nodes.get(loop_state.node_index);
+            backend.scheduler.schedule_tick(node_id, delay, priority);
+            backend.nodes[node_id].pending_tick = true;
+        }
+    }
 
     // Create a mapping from block pos to backend NodeId
     for i in 0..backend.blocks.len() {

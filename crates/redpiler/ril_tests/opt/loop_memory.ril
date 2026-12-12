@@ -1,0 +1,21 @@
+test_args "--passes=loop-memory"
+
+# A ring of four repeaters with pattern 1,0,0,1 and a lamp tap.
+# Pending ticks are not represented in RIL, so this ring is static in
+# the test graph and must not fold; see the pass unit tests for the
+# folding case with pending ticks.
+circuit @ring_input {
+  %lamp = lamp true, [%r0:0]
+  %r0 = repeater 1, false, false, true, [%r3:0], []
+  %r1 = repeater 1, false, false, false, [%r0:0], []
+  %r2 = repeater 1, false, false, false, [%r1:0], []
+  %r3 = repeater 1, false, false, true, [%r2:0], []
+}
+
+test(@ring_input) circuit @ring {
+  %lamp = lamp true, [%r0:0]
+  %r0 = repeater 1, false, false, true, [%r3:0], []
+  %r1 = repeater 1, false, false, false, [%r0:0], []
+  %r2 = repeater 1, false, false, false, [%r1:0], []
+  %r3 = repeater 1, false, false, true, [%r2:0], []
+}

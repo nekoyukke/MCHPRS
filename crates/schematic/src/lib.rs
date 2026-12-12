@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use itertools::Itertools;
-use mchprs_blocks::block_entities::BlockEntity;
+use mchprs_blocks::block_entities::{BlockEntity, SignBlockEntityText};
 use mchprs_blocks::blocks::Block;
 use mchprs_blocks::BlockPos;
 use mchprs_world::storage::PalettedBitBuffer;
@@ -25,6 +25,56 @@ pub struct WorldEditClipboard {
     pub size_z: u32,
     pub data: PalettedBitBuffer,
     pub block_entities: FxHashMap<BlockPos, BlockEntity>,
+    /// Signal type definitions for Redpiler port markers, in the config
+    /// syntax of `mchprs_redpiler::signal_type`, embedded in schematic
+    /// metadata (`RedpilerTypes`) so they travel with the schematic.
+    /// Port markers themselves live on signs (`in:<name>:<type>` /
+    /// `out:<name>:<type>`), which survive tools that strip metadata.
+    pub redpiler_types: Option<String>,
+}
+
+impl WorldEditClipboard {
+    /// Port marker lines from sign block entities, with their positions
+    /// relative to the clipboard origin. Lines look like `in:a:Bool` or
+    /// `out:y:4NumSys`; parsing and type checking is up to the caller.
+    pub fn port_markers(&self) -> Vec<(BlockPos, String)> {
+        let mut markers = Vec::new();
+        for (pos, block_entity) in &self.block_entities {
+            let BlockEntity::Sign(sign) = block_entity else {
+                continue;
+            };
+            for text in [&sign.front_text, &sign.back_text] {
+                for line in sign_lines(text) {
+                    let line = line.trim();
+                    if line.starts_with("in:") || line.starts_with("out:") {
+                        markers.push((*pos, line.to_owned()));
+                    }
+                }
+            }
+        }
+        markers.sort_by_key(|(pos, _)| (pos.x, pos.y, pos.z));
+        markers
+    }
+}
+
+fn sign_lines(encoded: &[u8]) -> Vec<String> {
+    let nbt::Value::Compound(compound) = SignBlockEntityText::decode(encoded) else {
+        return Vec::new();
+    };
+    let Some(nbt::Value::List(messages)) = compound.get("messages") else {
+        return Vec::new();
+    };
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            nbt::Value::Compound(message) => match message.get("text") {
+                Some(nbt::Value::String(text)) => Some(text.clone()),
+                _ => None,
+            },
+            nbt::Value::String(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn create_clipboard<W: World>(
@@ -48,6 +98,7 @@ pub fn create_clipboard<W: World>(
         size_z,
         data: PalettedBitBuffer::new((size_x * size_y * size_z) as usize, 9),
         block_entities: FxHashMap::default(),
+        redpiler_types: None,
     };
     let mut i = 0;
     for y in start_pos.y..=end_pos.y {
@@ -288,6 +339,13 @@ fn load_schematic_sponge(
         size_y,
         size_z,
     )?;
+    let redpiler_types = match nbt.get("Metadata") {
+        Some(nbt::Value::Compound(metadata)) => match metadata.get("RedpilerTypes") {
+            Some(nbt::Value::String(types)) => Some(types.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
     Ok(WorldEditClipboard {
         size_x,
         size_y,
@@ -297,6 +355,7 @@ fn load_schematic_sponge(
         offset_z,
         data,
         block_entities,
+        redpiler_types,
     })
 }
 
@@ -308,6 +367,8 @@ struct Metadata {
     offset_y: i32,
     #[serde(rename = "WEOffsetZ")]
     offset_z: i32,
+    #[serde(rename = "RedpilerTypes", skip_serializing_if = "Option::is_none")]
+    redpiler_types: Option<String>,
 }
 
 /// Used to serialize schematics in NBT. This cannot be used for deserialization because of
@@ -403,6 +464,7 @@ pub fn save_schematic(path: &Path, clipboard: &WorldEditClipboard) -> Result<()>
         offset_x,
         offset_y,
         offset_z,
+        redpiler_types: clipboard.redpiler_types.clone(),
     };
     let schematic = Schematic {
         width: size_x as i16,
@@ -418,4 +480,63 @@ pub fn save_schematic(path: &Path, clipboard: &WorldEditClipboard) -> Result<()>
     nbt::to_gzip_writer(&mut file, &schematic, Some("Schematic"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mchprs_blocks::block_entities::SignBlockEntity;
+    use mchprs_text::TextComponent;
+
+    #[test]
+    fn redpiler_types_and_port_markers_round_trip() {
+        let sign_text = SignBlockEntityText {
+            messages: [
+                TextComponent {
+                    text: "in:a:Bool".to_owned(),
+                    ..Default::default()
+                },
+                TextComponent {
+                    text: "out:y:4NumSys".to_owned(),
+                    ..Default::default()
+                },
+                TextComponent::default(),
+                TextComponent::default(),
+            ],
+            ..Default::default()
+        };
+        let mut block_entities = FxHashMap::default();
+        block_entities.insert(
+            BlockPos::new(0, 0, 0),
+            BlockEntity::Sign(Box::new(SignBlockEntity {
+                front_text: sign_text.encode(),
+                back_text: SignBlockEntityText::default().encode(),
+            })),
+        );
+        let clipboard = WorldEditClipboard {
+            offset_x: 0,
+            offset_y: 0,
+            offset_z: 0,
+            size_x: 1,
+            size_y: 1,
+            size_z: 1,
+            data: PalettedBitBuffer::new(1, 9),
+            block_entities,
+            redpiler_types: Some(
+                "Bool := [0] | [1:15]\n4NumSys := [0:3] | [4:7] | [8:11] | [12:15]".to_owned(),
+            ),
+        };
+
+        let path = std::env::temp_dir().join("mchprs_redpiler_types_test.schem");
+        save_schematic(&path, &clipboard).unwrap();
+        let loaded = load_schematic(&path).unwrap();
+        assert_eq!(loaded.redpiler_types, clipboard.redpiler_types);
+        let markers: Vec<String> = loaded
+            .port_markers()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        assert_eq!(markers, vec!["in:a:Bool", "out:y:4NumSys"]);
+        let _ = std::fs::remove_file(path);
+    }
 }

@@ -1,3 +1,4 @@
+use crate::analog_formula::AnalogFormula;
 use crate::compile_graph::{
     CompileGraph, CompileLink, CompileNode, Direction, EdgeRef, LinkType, NodeIdx, NodeState,
     NodeType,
@@ -123,7 +124,7 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
     dump_node_name(f, ctx, ctx.node_idx)?;
     write!(f, " = ")?;
 
-    match node.ty {
+    match &node.ty {
         NodeType::Repeater {
             delay,
             facing_diode,
@@ -151,7 +152,7 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
             f,
             "comparator {}, {}, {}, {}, {}, {}",
             mode,
-            FarInputFormatter(far_input),
+            FarInputFormatter(*far_input),
             facing_diode,
             node.state.output_strength,
             inputs.default_inputs(),
@@ -188,7 +189,10 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
                 inputs.default_inputs()
             )
         }
-        NodeType::AnalogLut1 { table } => {
+        NodeType::AnalogLut1 {
+            table,
+            contributions,
+        } => {
             write!(f, "analog_lut1 {}, [", node.state.output_strength)?;
             for (i, value) in table.iter().enumerate() {
                 if i != 0 {
@@ -196,7 +200,67 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
                 }
                 write!(f, "{}", value)?;
             }
+            write!(f, "], [")?;
+            for (i, value) in contributions.iter().enumerate() {
+                if i != 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", value)?;
+            }
             write!(f, "], {}", inputs.default_inputs())
+        }
+        NodeType::AnalogLut2 {
+            table,
+            contributions,
+        } => {
+            write!(f, "analog_lut2 {}, ", node.state.output_strength)?;
+            match contributions {
+                Some((base, contributions_a, contributions_b)) => {
+                    write!(f, "contrib, {}, [", base)?;
+                    for (i, value) in contributions_a.iter().enumerate() {
+                        if i != 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{}", value)?;
+                    }
+                    write!(f, "], [")?;
+                    for (i, value) in contributions_b.iter().enumerate() {
+                        if i != 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{}", value)?;
+                    }
+                    write!(f, "], ")?;
+                }
+                None => match AnalogFormula::fit(table) {
+                    Some(formula) => write!(f, "{}, ", formula.name())?,
+                    None => {
+                        write!(f, "table, [")?;
+                        for (i, value) in table.iter().enumerate() {
+                            if i != 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{}", value)?;
+                        }
+                        write!(f, "], ")?;
+                    }
+                },
+            }
+            write!(f, "{}, {}", inputs.default_inputs(), inputs.side_inputs())
+        }
+        NodeType::LoopMemory { slots, offset } => {
+            write!(
+                f,
+                "loop_memory {}, {}, [",
+                node.state.output_strength, offset
+            )?;
+            for (i, slot) in slots.iter().enumerate() {
+                if i != 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", if *slot { 1 } else { 0 })?;
+            }
+            write!(f, "]")
         }
     }?;
 
@@ -257,6 +321,8 @@ enum ComponentType {
     Constant,
     NoteBlock,
     AnalogLut1,
+    AnalogLut2,
+    LoopMemory,
 }
 
 impl ComponentType {
@@ -290,6 +356,9 @@ enum TokenType {
     ComponentType(ComponentType),
     Instrument(Instrument),
     ComparatorMode(ComparatorMode),
+    AnalogFormula(AnalogFormula),
+    Contrib,
+    Table,
     Bool(bool),
     Int(u32),
     String(String),
@@ -378,6 +447,9 @@ impl TokenType {
             ComponentType(_) => "component type",
             Instrument(_) => "instrument",
             ComparatorMode(_) => "comparator mode",
+            AnalogFormula(_) => "analog formula",
+            Contrib => "contrib keyword",
+            Table => "table keyword",
             Bool(_) => "boolean",
             Int(_) => "int",
             String(_) => "string",
@@ -574,6 +646,13 @@ impl<'a> Lexer<'a> {
             "constant" => TokenType::ComponentType(ComponentType::Constant),
             "note_block" => TokenType::ComponentType(ComponentType::NoteBlock),
             "analog_lut1" => TokenType::ComponentType(ComponentType::AnalogLut1),
+            "analog_lut2" => TokenType::ComponentType(ComponentType::AnalogLut2),
+            "loop_memory" => TokenType::ComponentType(ComponentType::LoopMemory),
+            "contrib" => TokenType::Contrib,
+            "table" => TokenType::Table,
+            _ if AnalogFormula::from_name(&word).is_some() => {
+                TokenType::AnalogFormula(AnalogFormula::from_name(&word).unwrap())
+            }
             // Note Block Instruments
             "harp" => TokenType::Instrument(Instrument::Harp),
             "basedrum" => TokenType::Instrument(Instrument::Basedrum),
@@ -970,23 +1049,108 @@ impl Parser {
             ComponentType::AnalogLut1 => {
                 let (_, output_strength) = self.expect_int()?;
                 self.expect_token(&[TokenType::Comma])?;
-                let table = self.parse_lut_table()?;
+                let table = self.parse_ss_list::<16>()?;
+                self.expect_token(&[TokenType::Comma])?;
+                let contributions = self.parse_ss_list::<15>()?;
                 self.expect_token(&[TokenType::Comma])?;
                 let inputs = self.parse_input_list(LinkType::Default)?;
                 ast::Component {
                     name,
                     inputs,
                     node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
-                    node_ty: NodeType::AnalogLut1 { table },
+                    node_ty: NodeType::AnalogLut1 {
+                        table,
+                        contributions,
+                    },
+                }
+            }
+            ComponentType::AnalogLut2 => {
+                let (_, output_strength) = self.expect_int()?;
+                self.expect_token(&[TokenType::Comma])?;
+                let kind = self.expect_token_with(
+                    |token| {
+                        matches!(
+                            token.ty,
+                            TokenType::AnalogFormula(_) | TokenType::Contrib | TokenType::Table
+                        )
+                    },
+                    &[TokenType::Contrib],
+                )?;
+                self.expect_token(&[TokenType::Comma])?;
+                let node_ty = match kind.ty {
+                    TokenType::AnalogFormula(formula) => NodeType::analog_lut2_formula(formula),
+                    TokenType::Table => {
+                        let table = self.parse_ss_list::<256>()?;
+                        self.expect_token(&[TokenType::Comma])?;
+                        NodeType::analog_lut2_table(Box::new(table))
+                    }
+                    TokenType::Contrib => {
+                        let (_, base) = self.expect_int()?;
+                        self.expect_token(&[TokenType::Comma])?;
+                        let contributions_a = self.parse_ss_list::<15>()?;
+                        self.expect_token(&[TokenType::Comma])?;
+                        let contributions_b = self.parse_ss_list::<15>()?;
+                        self.expect_token(&[TokenType::Comma])?;
+                        let mut table = Box::new([0u8; 256]);
+                        for a in 0..16 {
+                            for b in 0..16 {
+                                table[a * 16 + b] = (base as u8)
+                                    .max(contributions_a.iter().take(a).copied().max().unwrap_or(0))
+                                    .max(
+                                        contributions_b.iter().take(b).copied().max().unwrap_or(0),
+                                    );
+                            }
+                        }
+                        NodeType::AnalogLut2 {
+                            table,
+                            contributions: Some((base as u8, contributions_a, contributions_b)),
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let mut inputs = self.parse_input_list(LinkType::Default)?;
+                self.expect_token(&[TokenType::Comma])?;
+                inputs.append(&mut self.parse_input_list(LinkType::Side)?);
+                ast::Component {
+                    name,
+                    inputs,
+                    node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
+                    node_ty,
+                }
+            }
+            ComponentType::LoopMemory => {
+                let (_, output_strength) = self.expect_int()?;
+                self.expect_token(&[TokenType::Comma])?;
+                let (_, offset) = self.expect_int()?;
+                self.expect_token(&[TokenType::Comma])?;
+                self.expect_token(&[TokenType::LeftBracket])?;
+                let mut slots = Vec::new();
+                loop {
+                    let (_, value) = self.expect_int()?;
+                    slots.push(value > 0);
+                    let comma_or_bracket =
+                        self.expect_token(&[TokenType::Comma, TokenType::RightBracket])?;
+                    if comma_or_bracket.ty == TokenType::RightBracket {
+                        break;
+                    }
+                }
+                ast::Component {
+                    name,
+                    inputs: Vec::new(),
+                    node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
+                    node_ty: NodeType::LoopMemory {
+                        slots: slots.into_boxed_slice(),
+                        offset: offset as u16,
+                    },
                 }
             }
         })
     }
 
-    fn parse_lut_table(&mut self) -> RILParserResult<[u8; 16]> {
+    fn parse_ss_list<const N: usize>(&mut self) -> RILParserResult<[u8; N]> {
         self.expect_token(&[TokenType::LeftBracket])?;
-        let mut table = [0u8; 16];
-        for (i, entry) in table.iter_mut().enumerate() {
+        let mut list = [0u8; N];
+        for (i, entry) in list.iter_mut().enumerate() {
             if i != 0 {
                 self.expect_token(&[TokenType::Comma])?;
             }
@@ -994,13 +1158,13 @@ impl Parser {
             if value > 15 {
                 return Err(RILParserError::new(
                     token.pos,
-                    "analog_lut1 table entry out of range",
+                    "analog_lut1 entry out of range",
                 ));
             }
             *entry = value as u8;
         }
         self.expect_token(&[TokenType::RightBracket])?;
-        Ok(table)
+        Ok(list)
     }
 
     fn parse_comparator_far_input(&mut self) -> RILParserResult<Option<u8>> {

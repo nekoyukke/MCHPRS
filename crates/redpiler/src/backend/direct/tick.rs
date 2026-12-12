@@ -63,13 +63,46 @@ impl DirectBackend {
                 }
             }
             NodeType::AnalogLut1 { lut_id } => {
-                // Like a comparator, the output is recomputed from the
-                // current input when the tick fires. Short pulses that
-                // disappear before the tick are therefore not extended the
-                // way a repeater would extend them; see REPORT.md.
+                // Fire the due virtual repeater ticks. This extends short
+                // pulses and swallows short notches per threshold, like
+                // the original repeater layer; see `LutState`.
                 let (input_power, _) = get_all_input(node);
-                let new_strength = self.lut_tables[lut_id as usize][input_power as usize];
-                if new_strength != node.output_power {
+                let Some((new_strength, schedule)) =
+                    self.lut_states.lut1[lut_id as usize].tick(input_power, self.tick_gen)
+                else {
+                    return;
+                };
+                if let Some(priority) = schedule {
+                    let node = &mut self.nodes[node_id];
+                    schedule_tick(&mut self.scheduler, node_id, node, 1, priority);
+                }
+                if new_strength != self.nodes[node_id].output_power {
+                    self.set_node(node_id, new_strength > 0, new_strength);
+                }
+            }
+            NodeType::AnalogLut2 { lut_id } => {
+                let (input_a, input_b) = get_all_input(node);
+                let Some((new_strength, schedule)) =
+                    self.lut_states.lut2[lut_id as usize].tick(input_a, input_b, self.tick_gen)
+                else {
+                    return;
+                };
+                if let Some(priority) = schedule {
+                    let node = &mut self.nodes[node_id];
+                    schedule_tick(&mut self.scheduler, node_id, node, 1, priority);
+                }
+                if new_strength != self.nodes[node_id].output_power {
+                    self.set_node(node_id, new_strength > 0, new_strength);
+                }
+            }
+            NodeType::LoopMemory { loop_id } => {
+                let loop_state = &self.lut_states.loops[loop_id as usize];
+                let new_strength = loop_state.output_at(self.tick_gen);
+                if let Some((delay, priority)) = loop_state.next_wakeup(self.tick_gen) {
+                    let node = &mut self.nodes[node_id];
+                    schedule_tick(&mut self.scheduler, node_id, node, delay, priority);
+                }
+                if new_strength != self.nodes[node_id].output_power {
                     self.set_node(node_id, new_strength > 0, new_strength);
                 }
             }

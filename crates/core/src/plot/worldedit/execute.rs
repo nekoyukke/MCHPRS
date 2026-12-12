@@ -624,6 +624,7 @@ pub(super) fn execute_flip(ctx: CommandExecuteContext<'_>) {
             .iter()
             .map(|(pos, e)| (flip_pos(*pos), e.clone()))
             .collect(),
+        redpiler_types: clipboard.redpiler_types.clone(),
     };
 
     ctx.player.worldedit_clipboard = Some(cb);
@@ -730,6 +731,7 @@ pub(super) fn execute_rotate(ctx: CommandExecuteContext<'_>) {
             .iter()
             .map(|(pos, e)| (rotate_pos(*pos), e.clone()))
             .collect(),
+        redpiler_types: clipboard.redpiler_types.clone(),
     };
 
     ctx.player.worldedit_clipboard = Some(cb);

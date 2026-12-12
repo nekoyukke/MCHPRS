@@ -34,6 +34,7 @@ pub fn build_pass_pipeline<'p, W: World>(
         builder.add_pass::<dedup_links::DedupLinks>();
         builder.add_pass::<constant_fold::ConstantFold>();
         builder.add_pass::<analog_lut::AnalogLut>();
+        builder.add_pass::<loop_memory::LoopMemory>();
         builder.add_pass::<unreachable_output::UnreachableOutput>();
         builder.add_pass::<constant_coalesce::ConstantCoalesce>();
         builder.add_pass::<coalesce::Coalesce>();
@@ -70,6 +71,7 @@ impl<W: World> Default for PassRegistry<W> {
         registry.register_pass(coalesce::Coalesce);
         registry.register_pass(prune_orphans::PruneOrphans);
         registry.register_pass(analog_lut::AnalogLut);
+        registry.register_pass(loop_memory::LoopMemory);
 
         registry
     }

@@ -217,13 +217,55 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
         NodeType::Wire => default_input,
         NodeType::Constant => SSSet::singleton(state.output_strength),
         NodeType::Button | NodeType::Lever | NodeType::PressurePlate => SSSet::BINARY,
-        NodeType::AnalogLut1 { table } => {
-            // Image of the input set under the table.
-            let mut bits = 0u16;
+        NodeType::AnalogLut1 {
+            table,
+            contributions,
+        } => {
+            // Image of the input set under the table, plus every virtual
+            // repeater contribution: a dominated contribution can be the
+            // output during a transient even though it is not in the
+            // table's image.
+            let mut bits = 1u16 << table[0];
             for ss in 0..16u8 {
                 if default_input.contains(ss) {
                     bits |= 1 << table[ss as usize];
                 }
+            }
+            for contribution in contributions {
+                bits |= 1 << contribution;
+            }
+            SSSet(bits)
+        }
+        NodeType::AnalogLut2 {
+            table,
+            contributions,
+        } => {
+            let mut bits = 0u16;
+            for a in 0..16u8 {
+                if !default_input.contains(a) {
+                    continue;
+                }
+                for b in 0..16u8 {
+                    if side_input.contains(b) {
+                        bits |= 1 << table[a as usize * 16 + b as usize];
+                    }
+                }
+            }
+            if let Some((base, contributions_a, contributions_b)) = contributions {
+                bits |= 1 << base;
+                for contribution in contributions_a.iter().chain(contributions_b) {
+                    bits |= 1 << contribution;
+                }
+            }
+            SSSet(bits)
+        }
+        NodeType::LoopMemory { slots, .. } => {
+            let mut bits = 0u16;
+            if slots.iter().any(|slot| !slot) {
+                bits |= 1 << 0;
+            }
+            if slots.iter().any(|slot| *slot) {
+                bits |= 1 << 15;
             }
             SSSet(bits)
         }

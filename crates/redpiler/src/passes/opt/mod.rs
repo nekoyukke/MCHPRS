@@ -4,5 +4,6 @@ pub mod coalesce;
 pub mod constant_coalesce;
 pub mod constant_fold;
 pub mod dedup_links;
+pub mod loop_memory;
 pub mod prune_orphans;
 pub mod unreachable_output;

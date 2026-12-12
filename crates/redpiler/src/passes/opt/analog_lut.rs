@@ -25,11 +25,16 @@
 //! initial output reproduces the current contribution to each sink, and if
 //! folding strictly reduces the node count.
 //!
-//! Known non-equivalences (see DESIGN.md / REPORT.md in the abstraction
-//! project): the LUT recomputes its output from the current input when its
-//! tick fires, like a comparator, so short pulses are not extended the way
-//! a repeater extends them; and a single LUT node cannot reproduce the
-//! per-repeater tick priorities of the original layer exactly.
+//! The LUT node simulates one virtual delay-1 repeater per input
+//! threshold (see `contributions` on [`NodeType::AnalogLut1`]), so short
+//! pulses are extended and short notches swallowed per threshold, and
+//! even steady-state-dominated repeaters contribute during transients
+//! exactly as in the original layer. The remaining non-equivalence is
+//! tick priority: all virtual repeaters share the LUT node's single
+//! scheduler entry, so the intermediate output between depowering
+//! (Higher) and powering (High) ticks within one tick is not exposed to
+//! downstream nodes, and an entry scheduled at High keeps that priority
+//! even if a depowering threshold is noticed afterwards.
 
 use crate::compile_graph::{
     Annotations, CompileGraph, CompileLink, CompileNode, Direction, LinkType, NodeIdx, NodeState,
@@ -65,6 +70,15 @@ impl<W: World> Pass<W> for AnalogLut {
             }
         }
         trace!("AnalogLut folded {} repeaters", total_folded);
+
+        // Two one-input LUTs feeding the same sink are two repeater
+        // layers merging into one point; merge them into a two-input
+        // LUT, keeping both contribution banks so transients stay exact.
+        let mut total_merged = 0;
+        while try_merge_lut_pair(graph) {
+            total_merged += 1;
+        }
+        trace!("AnalogLut merged {} LUT pairs", total_merged);
     }
 
     fn status_message(&self) -> &'static str {
@@ -198,19 +212,29 @@ fn try_fold_source(graph: &mut CompileGraph, source: NodeIdx) -> usize {
         return 0;
     }
 
-    for (target, ty, contributions) in groups {
+    for (target, ty, group) in groups {
+        // One virtual repeater per input threshold. Repeaters sharing a
+        // threshold notice crossings at the same time, so only the
+        // strongest contribution per threshold matters; dominated
+        // contributions at other thresholds are kept, because they can
+        // be the only powered repeater during a transient.
+        let mut contributions = [0u8; 15];
+        for (a, b) in &group {
+            if (*a as usize) < contributions.len() {
+                let contribution = &mut contributions[*a as usize];
+                *contribution = (*contribution).max(15u8.saturating_sub(*b));
+            }
+        }
         let mut table = [0u8; 16];
         for (x, entry) in table.iter_mut().enumerate() {
-            *entry = contributions
-                .iter()
-                .filter(|(a, _)| x as u8 > *a)
-                .map(|(_, b)| 15u8.saturating_sub(*b))
-                .max()
-                .unwrap_or(0);
+            *entry = contributions.iter().take(x).copied().max().unwrap_or(0);
         }
         let initial_output = table[source_output as usize];
         let lut = graph.add_node(CompileNode {
-            ty: NodeType::AnalogLut1 { table },
+            ty: NodeType::AnalogLut1 {
+                table,
+                contributions,
+            },
             block: Default::default(),
             name: None,
             state: NodeState::comparator(initial_output > 0, initial_output),
@@ -227,6 +251,108 @@ fn try_fold_source(graph: &mut CompileGraph, source: NodeIdx) -> usize {
         graph.remove_node(cand.idx);
     }
     removed
+}
+
+struct Lut1Info {
+    idx: NodeIdx,
+    source: NodeIdx,
+    source_weight: u8,
+    target: NodeIdx,
+    target_link: CompileLink,
+    table: [u8; 16],
+    contributions: [u8; 15],
+    output_strength: u8,
+}
+
+fn lut1_info(graph: &CompileGraph, idx: NodeIdx) -> Option<Lut1Info> {
+    let node = &graph[idx];
+    let NodeType::AnalogLut1 {
+        table,
+        contributions,
+    } = node.ty
+    else {
+        return None;
+    };
+    if !node.is_removable() {
+        return None;
+    }
+    let mut incoming = graph.edges(idx, Direction::Incoming);
+    let input = incoming.next()?;
+    if incoming.next().is_some() || input.weight().ty != LinkType::Default {
+        return None;
+    }
+    let mut outgoing = graph.edges(idx, Direction::Outgoing);
+    let output = outgoing.next()?;
+    if outgoing.next().is_some() {
+        return None;
+    }
+    Some(Lut1Info {
+        idx,
+        source: input.source(),
+        source_weight: input.weight().ss,
+        target: output.target(),
+        target_link: *output.weight(),
+        table,
+        contributions,
+        output_strength: node.state.output_strength,
+    })
+}
+
+/// Merge two `AnalogLut1` nodes feeding the same sink into one
+/// `AnalogLut2`. Returns whether a pair was merged.
+fn try_merge_lut_pair(graph: &mut CompileGraph) -> bool {
+    let infos: Vec<Lut1Info> = graph
+        .node_indices()
+        .filter_map(|idx| lut1_info(graph, idx))
+        .collect();
+    for (i, first) in infos.iter().enumerate() {
+        for second in &infos[i + 1..] {
+            if first.target != second.target
+                || first.target_link.ty != second.target_link.ty
+                || first.source == second.source
+                || first.target == first.source
+                || first.target == second.source
+            {
+                continue;
+            }
+            // Contributions as seen by the sink, after output link decay.
+            let decay = |value: u8, weight: u8| value.saturating_sub(weight);
+            let contributions_a = first.contributions.map(|c| decay(c, first.target_link.ss));
+            let contributions_b = second
+                .contributions
+                .map(|c| decay(c, second.target_link.ss));
+            let base = decay(first.table[0], first.target_link.ss)
+                .max(decay(second.table[0], second.target_link.ss));
+            let mut table = Box::new([0u8; 256]);
+            for a in 0..16 {
+                for b in 0..16 {
+                    table[a * 16 + b] = decay(first.table[a], first.target_link.ss)
+                        .max(decay(second.table[b], second.target_link.ss));
+                }
+            }
+            let initial_output = decay(first.output_strength, first.target_link.ss)
+                .max(decay(second.output_strength, second.target_link.ss));
+            let lut = graph.add_node(CompileNode {
+                ty: NodeType::AnalogLut2 {
+                    table,
+                    contributions: Some((base, contributions_a, contributions_b)),
+                },
+                block: Default::default(),
+                name: None,
+                state: NodeState::comparator(initial_output > 0, initial_output),
+                is_input: false,
+                is_output: false,
+                annotations: Annotations::default(),
+            });
+            graph.add_edge(first.source, lut, CompileLink::default(first.source_weight));
+            graph.add_edge(second.source, lut, CompileLink::side(second.source_weight));
+            graph.add_edge(lut, first.target, CompileLink::new(first.target_link.ty, 0));
+            graph.remove_node(first.idx);
+            graph.remove_node(second.idx);
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -284,7 +410,7 @@ mod tests {
         let mut tables: Vec<[u8; 16]> = graph
             .all_node_weights()
             .filter_map(|node| match node.ty {
-                NodeType::AnalogLut1 { table } => Some(table),
+                NodeType::AnalogLut1 { table, .. } => Some(table),
                 _ => None,
             })
             .collect();
