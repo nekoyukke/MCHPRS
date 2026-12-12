@@ -7,6 +7,7 @@ use super::*;
 pub(super) fn update_node(
     scheduler: &mut TickScheduler,
     noteblock_info: &mut [NoteBlockInfo],
+    lut_tables: &[[u8; 16]],
     nodes: &mut Nodes,
     node_id: NodeId,
 ) {
@@ -100,6 +101,24 @@ pub(super) fn update_node(
                 if should_be_powered {
                     noteblock_info[noteblock_id as usize].pending = true;
                 }
+            }
+        }
+        NodeType::AnalogLut1 { lut_id } => {
+            if node.pending_tick {
+                return;
+            }
+            let (input_power, _) = get_all_input(node);
+            let output_power = lut_tables[lut_id as usize][input_power as usize];
+            if output_power != node.output_power {
+                // The repeater layer this replaces used High priority when
+                // powering and Higher when depowering (facing_diode repeaters
+                // are not folded). Mirror that as closely as a single node can.
+                let priority = if output_power < node.output_power {
+                    TickPriority::Higher
+                } else {
+                    TickPriority::High
+                };
+                schedule_tick(scheduler, node_id, node, 1, priority);
             }
         }
         _ => {} // unreachable!("Node {:?} should not be updated!", node.ty),

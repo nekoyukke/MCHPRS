@@ -124,6 +124,8 @@ pub struct DirectBackend {
     pos_map: FxHashMap<BlockPos, NodeId>,
     scheduler: TickScheduler,
     noteblock_info: Vec<NoteBlockInfo>,
+    /// Deduplicated tables for `NodeType::AnalogLut1` nodes.
+    lut_tables: Vec<[u8; 16]>,
 }
 
 impl DirectBackend {
@@ -167,6 +169,7 @@ impl DirectBackend {
             update::update_node(
                 &mut self.scheduler,
                 &mut self.noteblock_info,
+                &self.lut_tables,
                 &mut self.nodes,
                 update,
             );
@@ -207,6 +210,7 @@ impl JITBackend for DirectBackend {
         self.forward_links.clear();
         self.pos_map.clear();
         self.noteblock_info.clear();
+        self.lut_tables.clear();
     }
 
     fn on_use_block(&mut self, pos: BlockPos) {
@@ -384,6 +388,7 @@ impl fmt::Display for DirectBackend {
                 NodeType::Wire => "Wire".to_string(),
                 NodeType::Constant => format!("Constant({})", node.output_power),
                 NodeType::NoteBlock { .. } => "NoteBlock".to_string(),
+                NodeType::AnalogLut1 { lut_id } => format!("AnalogLut1({})", lut_id),
             };
             let pos = if !self.blocks[id].is_empty() {
                 let mut string = String::new();
@@ -410,5 +415,76 @@ impl fmt::Display for DirectBackend {
             }
         }
         writeln!(f, "}}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile_graph::{
+        Annotations, CompileGraph, CompileLink, CompileNode, NodeState, NodeType as CompileNodeType,
+    };
+
+    fn compile_node(ty: CompileNodeType, state: NodeState) -> CompileNode {
+        CompileNode {
+            ty,
+            block: Default::default(),
+            name: None,
+            state,
+            is_input: false,
+            is_output: false,
+            annotations: Annotations::default(),
+        }
+    }
+
+    #[test]
+    fn analog_lut1_ticks_with_exact_output_strength() {
+        let mut graph = CompileGraph::default();
+        let source = graph.add_node(compile_node(
+            CompileNodeType::Comparator {
+                mode: ComparatorMode::Compare,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(false, 0),
+        ));
+        let lut = graph.add_node(compile_node(
+            CompileNodeType::AnalogLut1 {
+                table: core::array::from_fn(|x| x as u8),
+            },
+            NodeState::comparator(false, 0),
+        ));
+        let lamp = graph.add_node(compile_node(
+            CompileNodeType::Lamp,
+            NodeState::simple(false),
+        ));
+        graph.add_edge(source, lut, CompileLink::default(0));
+        graph.add_edge(lut, lamp, CompileLink::default(0));
+
+        let mut backend = DirectBackend::default();
+        compile::compile(
+            &mut backend,
+            graph,
+            Vec::new(),
+            &CompilerOptions::default(),
+            Arc::new(TaskMonitor::default()),
+        );
+
+        let source_id = backend.nodes.get(0);
+        let lut_id = backend.nodes.get(1);
+        let lamp_id = backend.nodes.get(2);
+
+        // Source rises to 9; the LUT must follow one tick later with the
+        // exact strength, lighting the lamp.
+        backend.set_node(source_id, true, 9);
+        assert_eq!(backend.nodes[lut_id].output_power, 0);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 9);
+        assert!(backend.nodes[lamp_id].powered);
+
+        // And back down.
+        backend.set_node(source_id, false, 0);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 0);
     }
 }

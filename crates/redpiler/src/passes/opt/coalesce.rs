@@ -42,7 +42,13 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
         }
 
         let node = &graph[idx];
-        if matches!(node.ty, NodeType::Comparator { .. }) || !node.is_removable() {
+        // AnalogLut1 nodes are excluded: coalescing does not compare input
+        // link weights, and a LUT's exact input strength matters.
+        if matches!(
+            node.ty,
+            NodeType::Comparator { .. } | NodeType::AnalogLut1 { .. }
+        ) || !node.is_removable()
+        {
             continue;
         }
 
@@ -55,8 +61,12 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
         }
 
         let source = edge.source();
-        // Comparators might output less than 15 ss
-        if matches!(graph[source].ty, NodeType::Comparator { .. }) {
+        // Comparators and LUTs might output less than 15 ss, so the input
+        // link weight cannot be ignored when merging their outputs.
+        if matches!(
+            graph[source].ty,
+            NodeType::Comparator { .. } | NodeType::AnalogLut1 { .. }
+        ) {
             continue;
         }
         num_coalesced += coalesce_outgoing(graph, source, idx);

@@ -162,6 +162,11 @@ pub enum NodeType {
     NoteBlock {
         noteblock_id: u16,
     },
+    /// Index into the backend's deduplicated LUT table storage, so that
+    /// `Node` stays small enough to fit in a cache line.
+    AnalogLut1 {
+        lut_id: u16,
+    },
 }
 
 #[repr(align(16))]

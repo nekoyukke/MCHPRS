@@ -217,5 +217,15 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
         NodeType::Wire => default_input,
         NodeType::Constant => SSSet::singleton(state.output_strength),
         NodeType::Button | NodeType::Lever | NodeType::PressurePlate => SSSet::BINARY,
+        NodeType::AnalogLut1 { table } => {
+            // Image of the input set under the table.
+            let mut bits = 0u16;
+            for ss in 0..16u8 {
+                if default_input.contains(ss) {
+                    bits |= 1 << table[ss as usize];
+                }
+            }
+            SSSet(bits)
+        }
     }
 }

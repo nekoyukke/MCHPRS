@@ -1,0 +1,17 @@
+test_args "--passes=analog-lut"
+
+# A partial analog repeater layer: only distances 0, 7 and 14 are present.
+# f(x) = 0 for x = 0, 1 for 1 <= x <= 7, 8 for 8 <= x <= 14, 15 for x = 15.
+circuit @partial_input {
+  %source = comparator compare, none, false, 9, [], []
+  %repeater0 = repeater 1, false, false, true, [%source:0], []
+  %repeater7 = repeater 1, false, false, true, [%source:7], []
+  %repeater14 = repeater 1, false, false, false, [%source:14], []
+  %sink = comparator compare, none, false, 8, [%repeater0:14, %repeater7:7, %repeater14:0], []
+}
+
+test(@partial_input) circuit @partial {
+  %source = comparator compare, none, false, 9, [], []
+  %sink = comparator compare, none, false, 8, [%5:0], []
+  %5 = analog_lut1 8, [0, 1, 1, 1, 1, 1, 1, 1, 8, 8, 8, 8, 8, 8, 8, 15], [%source:0]
+}

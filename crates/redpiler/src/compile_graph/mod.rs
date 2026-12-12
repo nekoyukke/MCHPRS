@@ -32,6 +32,14 @@ pub enum NodeType {
         instrument: Instrument,
         note: u8,
     },
+    /// A one-input analog lookup table, produced by abstraction passes.
+    ///
+    /// The input is the strongest default input strength (after link decay),
+    /// the output is `table[input]`, produced with a 1 redstone tick delay.
+    /// Output strengths are exact; they are never rounded to a type group.
+    AnalogLut1 {
+        table: [u8; 16],
+    },
 }
 
 impl NodeType {

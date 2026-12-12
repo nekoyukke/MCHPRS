@@ -25,6 +25,7 @@ fn compile_node(
     nodes_len: usize,
     nodes_map: &FxHashMap<NodeIdx, usize>,
     noteblock_info: &mut Vec<NoteBlockInfo>,
+    lut_tables: &mut Vec<[u8; 16]>,
     forward_links: &mut ForwardLinks,
     stats: &mut FinalGraphStats,
 ) -> Node {
@@ -129,6 +130,19 @@ fn compile_node(
             });
             NodeType::NoteBlock { noteblock_id }
         }
+        CNodeType::AnalogLut1 { table } => {
+            // Deduplicate identical tables so repeated abstractions share storage.
+            let lut_id = match lut_tables.iter().position(|t| t == table) {
+                Some(id) => id,
+                None => {
+                    lut_tables.push(*table);
+                    lut_tables.len() - 1
+                }
+            };
+            NodeType::AnalogLut1 {
+                lut_id: lut_id.try_into().expect("too many distinct LUT tables"),
+            }
+        }
     };
 
     Node {
@@ -170,6 +184,7 @@ pub fn compile(
                 nodes_len,
                 &nodes_map,
                 &mut backend.noteblock_info,
+                &mut backend.lut_tables,
                 &mut backend.forward_links,
                 &mut stats,
             )

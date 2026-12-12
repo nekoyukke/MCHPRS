@@ -188,6 +188,16 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
                 inputs.default_inputs()
             )
         }
+        NodeType::AnalogLut1 { table } => {
+            write!(f, "analog_lut1 {}, [", node.state.output_strength)?;
+            for (i, value) in table.iter().enumerate() {
+                if i != 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", value)?;
+            }
+            write!(f, "], {}", inputs.default_inputs())
+        }
     }?;
 
     if !node.block.is_empty() {
@@ -246,6 +256,7 @@ enum ComponentType {
     Wire,
     Constant,
     NoteBlock,
+    AnalogLut1,
 }
 
 impl ComponentType {
@@ -537,7 +548,7 @@ impl<'a> Lexer<'a> {
         let pos = self.src_iter.peek().unwrap().0;
         let mut word = String::new();
         while let Some(&(_, c)) = self.src_iter.peek() {
-            if !c.is_ascii_alphabetic() && c != '_' {
+            if !c.is_ascii_alphanumeric() && c != '_' {
                 break;
             }
             word.push(c);
@@ -562,6 +573,7 @@ impl<'a> Lexer<'a> {
             "wire" => TokenType::ComponentType(ComponentType::Wire),
             "constant" => TokenType::ComponentType(ComponentType::Constant),
             "note_block" => TokenType::ComponentType(ComponentType::NoteBlock),
+            "analog_lut1" => TokenType::ComponentType(ComponentType::AnalogLut1),
             // Note Block Instruments
             "harp" => TokenType::Instrument(Instrument::Harp),
             "basedrum" => TokenType::Instrument(Instrument::Basedrum),
@@ -955,7 +967,40 @@ impl Parser {
                     },
                 }
             }
+            ComponentType::AnalogLut1 => {
+                let (_, output_strength) = self.expect_int()?;
+                self.expect_token(&[TokenType::Comma])?;
+                let table = self.parse_lut_table()?;
+                self.expect_token(&[TokenType::Comma])?;
+                let inputs = self.parse_input_list(LinkType::Default)?;
+                ast::Component {
+                    name,
+                    inputs,
+                    node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
+                    node_ty: NodeType::AnalogLut1 { table },
+                }
+            }
         })
+    }
+
+    fn parse_lut_table(&mut self) -> RILParserResult<[u8; 16]> {
+        self.expect_token(&[TokenType::LeftBracket])?;
+        let mut table = [0u8; 16];
+        for (i, entry) in table.iter_mut().enumerate() {
+            if i != 0 {
+                self.expect_token(&[TokenType::Comma])?;
+            }
+            let (token, value) = self.expect_int()?;
+            if value > 15 {
+                return Err(RILParserError::new(
+                    token.pos,
+                    "analog_lut1 table entry out of range",
+                ));
+            }
+            *entry = value as u8;
+        }
+        self.expect_token(&[TokenType::RightBracket])?;
+        Ok(table)
     }
 
     fn parse_comparator_far_input(&mut self) -> RILParserResult<Option<u8>> {

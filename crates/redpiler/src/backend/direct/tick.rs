@@ -62,6 +62,17 @@ impl DirectBackend {
                     self.set_node(node_id, false, 0);
                 }
             }
+            NodeType::AnalogLut1 { lut_id } => {
+                // Like a comparator, the output is recomputed from the
+                // current input when the tick fires. Short pulses that
+                // disappear before the tick are therefore not extended the
+                // way a repeater would extend them; see REPORT.md.
+                let (input_power, _) = get_all_input(node);
+                let new_strength = self.lut_tables[lut_id as usize][input_power as usize];
+                if new_strength != node.output_power {
+                    self.set_node(node_id, new_strength > 0, new_strength);
+                }
+            }
             _ => {} //unreachable!("Node {:?} should not be ticked!", node.ty),
         }
     }

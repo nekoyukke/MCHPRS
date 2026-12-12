@@ -34,7 +34,10 @@ fn fold_node(graph: &mut CompileGraph, idx: NodeIdx) -> bool {
     if node.state.pending_tick
         || !matches!(
             node.ty,
-            NodeType::Comparator { .. } | NodeType::Repeater { .. } | NodeType::Torch
+            NodeType::Comparator { .. }
+                | NodeType::Repeater { .. }
+                | NodeType::Torch
+                | NodeType::AnalogLut1 { .. }
         )
     {
         return false;
