@@ -45,6 +45,7 @@ static EMPTY_PLOT: LazyLock<PlotData> = LazyLock::new(|| {
             }
         }
         let mut world = PlotWorld {
+            redpiler_types: None,
             x: 0,
             z: 0,
             chunks,

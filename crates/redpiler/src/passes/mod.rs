@@ -27,6 +27,7 @@ pub fn build_pass_pipeline<'p, W: World>(
     let mut builder = PassPipelineBuilder::new(registry);
 
     builder.add_pass::<identify_nodes::IdentifyNodes>();
+    builder.add_pass::<port_markers::PortMarkers>();
     builder.add_pass::<input_search::InputSearch>();
     builder.add_pass::<clamp_weights::ClampWeights>();
 
@@ -34,6 +35,7 @@ pub fn build_pass_pipeline<'p, W: World>(
         builder.add_pass::<dedup_links::DedupLinks>();
         builder.add_pass::<constant_fold::ConstantFold>();
         builder.add_pass::<analog_lut::AnalogLut>();
+        builder.add_pass::<cone::ConeAbstract>();
         builder.add_pass::<loop_memory::LoopMemory>();
         builder.add_pass::<unreachable_output::UnreachableOutput>();
         builder.add_pass::<constant_coalesce::ConstantCoalesce>();
@@ -57,6 +59,7 @@ impl<W: World> Default for PassRegistry<W> {
 
         // Frontend passes
         registry.register_pass(identify_nodes::IdentifyNodes);
+        registry.register_pass(port_markers::PortMarkers);
         registry.register_pass(input_search::InputSearch);
 
         // Analysis Passes
@@ -71,6 +74,7 @@ impl<W: World> Default for PassRegistry<W> {
         registry.register_pass(coalesce::Coalesce);
         registry.register_pass(prune_orphans::PruneOrphans);
         registry.register_pass(analog_lut::AnalogLut);
+        registry.register_pass(cone::ConeAbstract);
         registry.register_pass(loop_memory::LoopMemory);
 
         registry

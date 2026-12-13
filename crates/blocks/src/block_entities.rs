@@ -105,6 +105,34 @@ pub struct SignBlockEntity {
     pub back_text: Vec<u8>,
 }
 
+impl SignBlockEntity {
+    /// All text lines, front then back.
+    pub fn lines(&self) -> Vec<String> {
+        [&self.front_text, &self.back_text]
+            .into_iter()
+            .flat_map(|encoded| {
+                let nbt::Value::Compound(compound) = SignBlockEntityText::decode(encoded) else {
+                    return Vec::new();
+                };
+                let Some(nbt::Value::List(messages)) = compound.get("messages") else {
+                    return Vec::new();
+                };
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        nbt::Value::Compound(message) => match message.get("text") {
+                            Some(nbt::Value::String(text)) => Some(text.clone()),
+                            _ => None,
+                        },
+                        nbt::Value::String(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
 impl Default for SignBlockEntity {
     fn default() -> Self {
         let def = SignBlockEntityText::default().encode();

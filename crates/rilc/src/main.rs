@@ -176,6 +176,7 @@ fn main() -> ExitCode {
                 print_before_backend: false,
                 backend_variant: Default::default(),
                 passes,
+                ..Default::default()
             };
             compile::compile(&input_path, &output_path, &options);
         }

@@ -139,27 +139,37 @@ fn compile_node(
         }
         CNodeType::AnalogLut1 {
             table,
-            contributions,
+            stages,
+            delay,
+            sampled,
         } => {
             // Each LUT node gets its own virtual repeater state, seeded
             // from the current input so powered thresholds match the
             // layer it replaced.
             let lut_id = lut_states.lut1.len();
-            lut_states
-                .lut1
-                .push(LutState::new(table[0], *contributions, default_input_power));
+            lut_states.lut1.push(LutState::new(
+                *table,
+                stages,
+                *delay,
+                *sampled,
+                default_input_power,
+            ));
             NodeType::AnalogLut1 {
                 lut_id: lut_id.try_into().expect("too many LUT nodes"),
             }
         }
         CNodeType::AnalogLut2 {
             table,
-            contributions,
+            stages,
+            delay,
+            sampled,
         } => {
             let lut_id = lut_states.lut2.len();
             lut_states.lut2.push(Lut2State::new(
                 table,
-                *contributions,
+                stages,
+                *delay,
+                *sampled,
                 default_input_power,
                 side_input_power,
             ));
@@ -167,11 +177,31 @@ fn compile_node(
                 lut_id: lut_id.try_into().expect("too many LUT nodes"),
             }
         }
-        CNodeType::LoopMemory { slots, offset } => {
+        CNodeType::LoopMemory {
+            slots,
+            offset,
+            group,
+            write_offset,
+            transform,
+        } => {
+            // Ports of one ring share one group state.
+            let group_index = match lut_states.loop_group_ids.iter().position(|id| id == group) {
+                Some(index) => index,
+                None => {
+                    lut_states.loop_group_ids.push(*group);
+                    lut_states
+                        .loop_groups
+                        .push(super::node::LoopGroupState::new(slots.clone(), *transform));
+                    lut_states.loop_groups.len() - 1
+                }
+            };
             let loop_id = lut_states.loops.len();
-            lut_states
-                .loops
-                .push(LoopState::new(slots.clone(), *offset, nodes_map[&node_idx]));
+            lut_states.loops.push(LoopState::new(
+                group_index,
+                *offset,
+                *write_offset,
+                nodes_map[&node_idx],
+            ));
             NodeType::LoopMemory {
                 loop_id: loop_id.try_into().expect("too many loop memory nodes"),
             }
@@ -240,7 +270,8 @@ pub fn compile(
 
     // Loop memory read ports wake at their next run boundary.
     for loop_state in &backend.lut_states.loops {
-        if let Some((delay, priority)) = loop_state.next_wakeup(0) {
+        let group = &backend.lut_states.loop_groups[loop_state.group];
+        if let Some((delay, priority)) = loop_state.next_wakeup(group, 0) {
             let node_id = backend.nodes.get(loop_state.node_index);
             backend.scheduler.schedule_tick(node_id, delay, priority);
             backend.nodes[node_id].pending_tick = true;

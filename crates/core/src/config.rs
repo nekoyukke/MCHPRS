@@ -83,6 +83,7 @@ gen_config! {
     luckperms: Option<PermissionsConfig> = None,
     block_in_hitbox: bool = true,
     auto_redpiler: bool = false,
+    redpiler_types_file: String = "redpiler_types.txt".to_string(),
     velocity: Option<VelocityConfig> = None,
     autosave_interval_seconds: i64 = 0
 }

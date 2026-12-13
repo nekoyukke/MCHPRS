@@ -35,59 +35,119 @@ pub enum NodeType {
     },
     /// A one-input analog lookup table, produced by abstraction passes.
     ///
-    /// The input is the strongest default input strength (after link decay).
-    /// In steady state the output is `table[input]`, produced with a
-    /// 1 redstone tick delay. Output strengths are exact; they are never
-    /// rounded to a type group.
+    /// The input is the strongest default input strength (after link
+    /// decay). In steady state the output is `table[input]`, produced
+    /// with `delay` redstone ticks of latency. Output strengths are
+    /// exact; they are never rounded to a type group.
     ///
-    /// The table alone does not determine the transient behaviour of the
-    /// repeater layer this abstracts: a repeater whose contribution is
-    /// dominated in steady state can still be the only one powered during
-    /// a transient, because each repeater notices threshold crossings (and
-    /// extends short pulses) independently. `contributions[a]` is therefore
-    /// the output contribution of a virtual delay-1 repeater that powers
-    /// when the input exceeds `a` (0 if there is none), and the backend
-    /// simulates those virtual repeaters. The invariant is
-    /// `table[x] == max(table[0], max { contributions[a] : a < x })`, so
-    /// `table` is non-decreasing.
+    /// Transient semantics come in two forms:
+    /// - Staged (`sampled == false`): `stages` is a pipeline of virtual
+    ///   repeater layers, one per tick of delay. Each stage's
+    ///   `contributions[a]` is the output contribution of a virtual
+    ///   delay-1 repeater that powers when the stage input exceeds `a`,
+    ///   simulated with exact repeater semantics (short-pulse extension,
+    ///   notch swallowing, dominated contributions showing up during
+    ///   transients). Composing n repeater layers into one node is
+    ///   concatenating their stages, so the table composes as
+    ///   `f_n ∘ … ∘ f_1` while the transient behaviour stays exact.
+    /// - Sampled (`sampled == true`, `stages` empty): the node models a
+    ///   levelized comparator cone. Input changes schedule a tick; at
+    ///   the tick the current input is sampled (a pulse that vanished
+    ///   before the tick is not extended, like a comparator) and
+    ///   `table[sample]` is delivered `delay - 1` ticks later.
     AnalogLut1 {
         table: [u8; 16],
-        contributions: [u8; 15],
+        stages: Vec<Lut1Stage>,
+        delay: u8,
+        sampled: bool,
     },
     /// A two-input analog lookup table. The default input is `a`, the
     /// side input is `b` (the comparator convention), and in steady
-    /// state the output is `table[a * 16 + b]` after a 1 redstone tick
-    /// delay. When the table exactly matches a known formula
+    /// state the output is `table[a * 16 + b]` after `delay` redstone
+    /// ticks. When the table exactly matches a known formula
     /// ([`AnalogFormula::fit`]), the backend evaluates the formula
     /// instead of storing the table.
     ///
-    /// Transient semantics depend on `contributions`:
-    /// - `Some((base, contributions_a, contributions_b))`: the node is
-    ///   two merged repeater layers. Each entry is a virtual delay-1
-    ///   repeater contribution per input threshold, simulated exactly
-    ///   like `AnalogLut1`, and the output is the maximum powered
-    ///   contribution (or `base`). The invariant is
-    ///   `table[a * 16 + b] == max(base, max { contributions_a[i] : i < a },
-    ///   max { contributions_b[i] : i < b })`.
-    /// - `None`: each input passes through a bank of threshold
-    ///   repeaters (levels 1..=15), so short pulses on either input are
-    ///   extended per level, and the delayed levels index the table.
+    /// Staged transient semantics: the first stage is either two merged
+    /// repeater layers (`Contributions`, exact per-threshold virtual
+    /// repeaters per input) or a threshold bank per input
+    /// (`ThresholdBank`, short pulses extended per level, delayed
+    /// levels index the table/formula). Further stages are one-input
+    /// repeater layers fed by the previous stage's output, which is how
+    /// a following `AnalogLut1` composes into this node. Sampled
+    /// semantics are as on `AnalogLut1`, for comparator cones.
     AnalogLut2 {
         table: Box<[u8; 256]>,
-        contributions: Option<(u8, [u8; 15], [u8; 15])>,
+        stages: Vec<Lut2Stage>,
+        delay: u8,
+        sampled: bool,
     },
-    /// A read port of a repeater loop memory: a ring of delay-1
-    /// repeaters whose powered pattern rotates by one position per
-    /// redstone tick. Instead of simulating the ring, the output is
-    /// computed lazily from the tick generation:
-    /// `slots[(offset - tick_gen) mod period]`, outputting 15 or 0.
-    /// The backend only wakes the node at run boundaries of the slot
-    /// pattern. Write ports and comparator loops are not supported yet;
-    /// the abstraction pass only folds rings without external inputs.
+    /// A read or write port of a loop memory: a ring of delay-1
+    /// repeaters or comparators whose slot pattern rotates by one
+    /// position per redstone tick. Instead of simulating the ring, the
+    /// output is computed lazily from the tick generation. Ports of one
+    /// ring share `group`; the backend keeps one shared slot state per
+    /// group so write ports (`write_offset: Some(..)`, fed by external
+    /// inputs, no outgoing links) update the same tape the read ports
+    /// observe. `transform[x]` is what a slot value `x` becomes after
+    /// passing one ring element: identity for repeater rings, the
+    /// comparator function for comparator rings (whose values transform
+    /// every lap; signal strength has only 16 values, so iterating the
+    /// transform is tabulated). `slots` are the initial slot values in
+    /// ring order; every port of a group carries the same copy.
     LoopMemory {
-        slots: Box<[bool]>,
+        slots: Box<[u8]>,
         offset: u16,
+        group: u32,
+        write_offset: Option<u16>,
+        transform: [u8; 16],
     },
+}
+
+/// One pipeline stage of an `AnalogLut1`: a virtual repeater layer.
+/// `contributions[a]` is the contribution of the virtual repeater that
+/// powers when the stage input exceeds `a` (0 if there is none); the
+/// stage output is the maximum powered contribution, or `base`.
+/// `decay` is the link decay between the previous stage's output and
+/// this stage's input (ignored for the first stage, whose input decay
+/// is the node's incoming link).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Lut1Stage {
+    pub base: u8,
+    pub contributions: [u8; 15],
+    pub decay: u8,
+}
+
+impl Lut1Stage {
+    /// Steady-state output of this stage for a stage input strength.
+    pub fn eval(&self, input: u8) -> u8 {
+        self.contributions
+            .iter()
+            .take(input as usize)
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(self.base)
+    }
+
+    /// The steady-state table of this stage.
+    pub fn table(&self) -> [u8; 16] {
+        core::array::from_fn(|x| self.eval(x as u8))
+    }
+}
+
+/// One pipeline stage of an `AnalogLut2`. Only the first stage may be
+/// `Contributions` or `ThresholdBank`; later stages are one-input
+/// repeater layers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Lut2Stage {
+    Contributions {
+        base: u8,
+        contributions_a: [u8; 15],
+        contributions_b: [u8; 15],
+    },
+    ThresholdBank,
+    Lut1(Lut1Stage),
 }
 
 impl NodeType {
@@ -107,7 +167,13 @@ impl NodeType {
         }
         NodeType::AnalogLut1 {
             table,
-            contributions,
+            stages: vec![Lut1Stage {
+                base: table[0],
+                contributions,
+                decay: 0,
+            }],
+            delay: 1,
+            sampled: false,
         }
     }
 
@@ -116,7 +182,9 @@ impl NodeType {
     pub fn analog_lut2_formula(formula: AnalogFormula) -> NodeType {
         NodeType::AnalogLut2 {
             table: formula.table(),
-            contributions: None,
+            stages: vec![Lut2Stage::ThresholdBank],
+            delay: 1,
+            sampled: false,
         }
     }
 
@@ -125,7 +193,9 @@ impl NodeType {
     pub fn analog_lut2_table(table: Box<[u8; 256]>) -> NodeType {
         NodeType::AnalogLut2 {
             table,
-            contributions: None,
+            stages: vec![Lut2Stage::ThresholdBank],
+            delay: 1,
+            sampled: false,
         }
     }
 }
@@ -188,8 +258,26 @@ impl NodeState {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Annotations {}
+/// A port annotation from a marker sign (`in:<name>:<type>` /
+/// `out:<name>:<type>`) attached to a compile node. For an input port
+/// the type is a precondition recorded with the node: values in one
+/// group are promised indistinguishable to the part. For an output
+/// port the type is a classification; `verified` is set by passes
+/// that enumerate the part's behaviour and check the output against
+/// the type (strengths are classified, never rounded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortAnnotation {
+    pub name: String,
+    pub is_input: bool,
+    pub type_name: String,
+    pub signal_type: crate::signal_type::SignalType,
+    pub verified: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Annotations {
+    pub port: Option<PortAnnotation>,
+}
 
 #[derive(Debug)]
 pub struct CompileNode {

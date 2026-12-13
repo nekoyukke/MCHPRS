@@ -4,11 +4,13 @@ use super::node::{NodeId, NodeType};
 use super::*;
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_node(
     scheduler: &mut TickScheduler,
     noteblock_info: &mut [NoteBlockInfo],
     lut_states: &mut [LutState],
     lut2_states: &mut [Lut2State],
+    lut_loop_states: &mut [super::node::LoopState],
     tick_gen: u32,
     nodes: &mut Nodes,
     node_id: NodeId,
@@ -111,15 +113,23 @@ pub(super) fn update_node(
             // not itself pending still notices crossings, exactly like
             // the individual repeaters of the original layer.
             let (input_power, _) = get_all_input(node);
-            if let Some(priority) = lut_states[lut_id as usize].update(input_power, tick_gen) {
-                schedule_tick(scheduler, node_id, node, 1, priority);
+            for (delay, priority) in lut_states[lut_id as usize].update(input_power, tick_gen) {
+                schedule_tick(scheduler, node_id, node, delay, priority);
             }
         }
         NodeType::AnalogLut2 { lut_id } => {
             let (input_a, input_b) = get_all_input(node);
-            if let Some(priority) = lut2_states[lut_id as usize].update(input_a, input_b, tick_gen)
+            for (delay, priority) in lut2_states[lut_id as usize].update(input_a, input_b, tick_gen)
             {
-                schedule_tick(scheduler, node_id, node, 1, priority);
+                schedule_tick(scheduler, node_id, node, delay, priority);
+            }
+        }
+        NodeType::LoopMemory { loop_id } => {
+            // Write ports latch a nonzero input for their tick; read
+            // ports are driven by the tick generation, not updates.
+            let (input_power, _) = get_all_input(node);
+            if lut_loop_states[loop_id as usize].note_write_input(input_power) {
+                schedule_tick(scheduler, node_id, node, 1, TickPriority::Higher);
             }
         }
         _ => {} // unreachable!("Node {:?} should not be updated!", node.ty),

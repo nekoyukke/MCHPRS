@@ -1,7 +1,7 @@
 use crate::analog_formula::AnalogFormula;
 use crate::compile_graph::{
-    CompileGraph, CompileLink, CompileNode, Direction, EdgeRef, LinkType, NodeIdx, NodeState,
-    NodeType,
+    CompileGraph, CompileLink, CompileNode, Direction, EdgeRef, LinkType, Lut1Stage, Lut2Stage,
+    NodeIdx, NodeState, NodeType,
 };
 use crate::string_replacer::StringReplacer;
 use crate::CompilerOptions;
@@ -46,6 +46,17 @@ fn dump_edges<'a>(
             first = false;
         }
         dump_edge(f, ctx, edge.source(), edge.weight())?;
+    }
+    write!(f, "]")
+}
+
+fn dump_ss_list(f: &mut impl fmt::Write, values: &[u8]) -> fmt::Result {
+    write!(f, "[")?;
+    for (i, value) in values.iter().enumerate() {
+        if i != 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{}", value)?;
     }
     write!(f, "]")
 }
@@ -191,76 +202,112 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
         }
         NodeType::AnalogLut1 {
             table,
-            contributions,
+            stages,
+            delay,
+            sampled,
         } => {
-            write!(f, "analog_lut1 {}, [", node.state.output_strength)?;
-            for (i, value) in table.iter().enumerate() {
-                if i != 0 {
-                    write!(f, ", ")?;
+            let simple = *delay == 1
+                && !sampled
+                && stages.len() == 1
+                && stages[0].base == 0
+                && stages[0].decay == 0;
+            write!(f, "analog_lut1 {}, ", node.state.output_strength)?;
+            if simple {
+                dump_ss_list(f, table)?;
+                write!(f, ", ")?;
+                dump_ss_list(f, &stages[0].contributions)?;
+            } else {
+                write!(
+                    f,
+                    "delay {}, {}, ",
+                    delay,
+                    if *sampled { "sampled" } else { "staged" }
+                )?;
+                dump_ss_list(f, table)?;
+                for stage in stages {
+                    write!(f, ", {}, {}, ", stage.base, stage.decay)?;
+                    dump_ss_list(f, &stage.contributions)?;
                 }
-                write!(f, "{}", value)?;
             }
-            write!(f, "], [")?;
-            for (i, value) in contributions.iter().enumerate() {
-                if i != 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{}", value)?;
-            }
-            write!(f, "], {}", inputs.default_inputs())
+            write!(f, ", {}", inputs.default_inputs())
         }
         NodeType::AnalogLut2 {
             table,
-            contributions,
+            stages,
+            delay,
+            sampled,
         } => {
+            let simple = *delay == 1 && !sampled && stages.len() == 1;
             write!(f, "analog_lut2 {}, ", node.state.output_strength)?;
-            match contributions {
-                Some((base, contributions_a, contributions_b)) => {
-                    write!(f, "contrib, {}, [", base)?;
-                    for (i, value) in contributions_a.iter().enumerate() {
-                        if i != 0 {
-                            write!(f, ", ")?;
-                        }
-                        write!(f, "{}", value)?;
-                    }
-                    write!(f, "], [")?;
-                    for (i, value) in contributions_b.iter().enumerate() {
-                        if i != 0 {
-                            write!(f, ", ")?;
-                        }
-                        write!(f, "{}", value)?;
-                    }
-                    write!(f, "], ")?;
-                }
-                None => match AnalogFormula::fit(table) {
-                    Some(formula) => write!(f, "{}, ", formula.name())?,
-                    None => {
-                        write!(f, "table, [")?;
-                        for (i, value) in table.iter().enumerate() {
-                            if i != 0 {
-                                write!(f, ", ")?;
-                            }
-                            write!(f, "{}", value)?;
-                        }
-                        write!(f, "], ")?;
-                    }
-                },
+            if !simple {
+                write!(
+                    f,
+                    "delay {}, {}, ",
+                    delay,
+                    if *sampled { "sampled" } else { "staged" }
+                )?;
             }
-            write!(f, "{}, {}", inputs.default_inputs(), inputs.side_inputs())
+            if *sampled {
+                match AnalogFormula::fit(table) {
+                    Some(formula) => write!(f, "{}", formula.name())?,
+                    None => {
+                        write!(f, "table, ")?;
+                        dump_ss_list(f, &**table)?;
+                    }
+                }
+            } else {
+                for (i, stage) in stages.iter().enumerate() {
+                    if i != 0 {
+                        write!(f, ", ")?;
+                    }
+                    match stage {
+                        Lut2Stage::Contributions {
+                            base,
+                            contributions_a,
+                            contributions_b,
+                        } => {
+                            write!(f, "contrib, {}, ", base)?;
+                            dump_ss_list(f, contributions_a)?;
+                            write!(f, ", ")?;
+                            dump_ss_list(f, contributions_b)?;
+                        }
+                        Lut2Stage::ThresholdBank => match AnalogFormula::fit(table) {
+                            Some(formula) => write!(f, "{}", formula.name())?,
+                            None => {
+                                write!(f, "table, ")?;
+                                dump_ss_list(f, &**table)?;
+                            }
+                        },
+                        Lut2Stage::Lut1(stage) => {
+                            write!(f, "{}, {}, ", stage.base, stage.decay)?;
+                            dump_ss_list(f, &stage.contributions)?;
+                        }
+                    }
+                }
+            }
+            write!(f, ", {}, {}", inputs.default_inputs(), inputs.side_inputs())
         }
-        NodeType::LoopMemory { slots, offset } => {
+        NodeType::LoopMemory {
+            slots,
+            offset,
+            group,
+            write_offset,
+            transform,
+        } => {
             write!(
                 f,
-                "loop_memory {}, {}, [",
+                "loop_memory {}, {}, ",
                 node.state.output_strength, offset
             )?;
-            for (i, slot) in slots.iter().enumerate() {
-                if i != 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{}", if *slot { 1 } else { 0 })?;
+            dump_ss_list(f, slots)?;
+            write!(f, ", ")?;
+            dump_ss_list(f, transform)?;
+            write!(f, ", {}, ", group)?;
+            match write_offset {
+                Some(write_offset) => write!(f, "{}", write_offset)?,
+                None => write!(f, "none")?,
             }
-            write!(f, "]")
+            write!(f, ", {}", inputs.default_inputs())
         }
     }?;
 
@@ -359,6 +406,9 @@ enum TokenType {
     AnalogFormula(AnalogFormula),
     Contrib,
     Table,
+    Delay,
+    Sampled,
+    Staged,
     Bool(bool),
     Int(u32),
     String(String),
@@ -465,6 +515,9 @@ impl TokenType {
             RightParens => "')'",
             Comma => "','",
             Equals => "'='",
+            Delay => "'delay'",
+            Sampled => "'sampled'",
+            Staged => "'staged'",
         }
     }
 }
@@ -650,6 +703,9 @@ impl<'a> Lexer<'a> {
             "loop_memory" => TokenType::ComponentType(ComponentType::LoopMemory),
             "contrib" => TokenType::Contrib,
             "table" => TokenType::Table,
+            "delay" => TokenType::Delay,
+            "sampled" => TokenType::Sampled,
+            "staged" => TokenType::Staged,
             _ if AnalogFormula::from_name(&word).is_some() => {
                 TokenType::AnalogFormula(AnalogFormula::from_name(&word).unwrap())
             }
@@ -1049,9 +1105,65 @@ impl Parser {
             ComponentType::AnalogLut1 => {
                 let (_, output_strength) = self.expect_int()?;
                 self.expect_token(&[TokenType::Comma])?;
+                let (delay, sampled) = if matches!(
+                    self.tokens.peek().map(|token| &token.ty),
+                    Some(TokenType::Delay)
+                ) {
+                    self.expect_token(&[TokenType::Delay])?;
+                    let (_, delay) = self.expect_int()?;
+                    self.expect_token(&[TokenType::Comma])?;
+                    let kind = self.expect_token(&[TokenType::Sampled, TokenType::Staged])?;
+                    self.expect_token(&[TokenType::Comma])?;
+                    (delay as u8, kind.ty == TokenType::Sampled)
+                } else {
+                    (1, false)
+                };
                 let table = self.parse_ss_list::<16>()?;
-                self.expect_token(&[TokenType::Comma])?;
-                let contributions = self.parse_ss_list::<15>()?;
+                let mut stages = Vec::new();
+                if sampled {
+                    // No stages.
+                } else if delay == 1
+                    && stages.is_empty()
+                    && !matches!(
+                        self.tokens.peek().map(|token| &token.ty),
+                        Some(TokenType::Comma)
+                    )
+                {
+                    unreachable!()
+                } else {
+                    // Staged form (also the legacy form): either one
+                    // bare contribution list, or per stage
+                    // `base, decay, [contributions]`. The legacy form
+                    // is a single list after the table.
+                    for stage_index in 0..delay.max(1) {
+                        self.expect_token(&[TokenType::Comma])?;
+                        if delay == 1
+                            && matches!(
+                                self.tokens.peek().map(|token| &token.ty),
+                                Some(TokenType::LeftBracket)
+                            )
+                        {
+                            let contributions = self.parse_ss_list::<15>()?;
+                            stages.push(Lut1Stage {
+                                base: 0,
+                                contributions,
+                                decay: 0,
+                            });
+                        } else {
+                            let _ = stage_index;
+                            let (_, base) = self.expect_int()?;
+                            self.expect_token(&[TokenType::Comma])?;
+                            let (_, decay) = self.expect_int()?;
+                            self.expect_token(&[TokenType::Comma])?;
+                            let contributions = self.parse_ss_list::<15>()?;
+                            stages.push(Lut1Stage {
+                                base: base as u8,
+                                contributions,
+                                decay: decay as u8,
+                            });
+                        }
+                    }
+                }
                 self.expect_token(&[TokenType::Comma])?;
                 let inputs = self.parse_input_list(LinkType::Default)?;
                 ast::Component {
@@ -1060,13 +1172,29 @@ impl Parser {
                     node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
                     node_ty: NodeType::AnalogLut1 {
                         table,
-                        contributions,
+                        stages,
+                        delay,
+                        sampled,
                     },
                 }
             }
             ComponentType::AnalogLut2 => {
                 let (_, output_strength) = self.expect_int()?;
                 self.expect_token(&[TokenType::Comma])?;
+                let (delay, sampled) = if matches!(
+                    self.tokens.peek().map(|token| &token.ty),
+                    Some(TokenType::Delay)
+                ) {
+                    self.expect_token(&[TokenType::Delay])?;
+                    let (_, delay) = self.expect_int()?;
+                    self.expect_token(&[TokenType::Comma])?;
+                    let kind = self.expect_token(&[TokenType::Sampled, TokenType::Staged])?;
+                    self.expect_token(&[TokenType::Comma])?;
+                    (delay as u8, kind.ty == TokenType::Sampled)
+                } else {
+                    (1, false)
+                };
+                // First stage (or the sampled function).
                 let kind = self.expect_token_with(
                     |token| {
                         matches!(
@@ -1076,21 +1204,34 @@ impl Parser {
                     },
                     &[TokenType::Contrib],
                 )?;
-                self.expect_token(&[TokenType::Comma])?;
-                let node_ty = match kind.ty {
-                    TokenType::AnalogFormula(formula) => NodeType::analog_lut2_formula(formula),
+                let (mut table, mut stages) = match kind.ty {
+                    TokenType::AnalogFormula(formula) => (
+                        formula.table(),
+                        if sampled {
+                            Vec::new()
+                        } else {
+                            vec![Lut2Stage::ThresholdBank]
+                        },
+                    ),
                     TokenType::Table => {
-                        let table = self.parse_ss_list::<256>()?;
                         self.expect_token(&[TokenType::Comma])?;
-                        NodeType::analog_lut2_table(Box::new(table))
+                        let table = self.parse_ss_list::<256>()?;
+                        (
+                            Box::new(table),
+                            if sampled {
+                                Vec::new()
+                            } else {
+                                vec![Lut2Stage::ThresholdBank]
+                            },
+                        )
                     }
                     TokenType::Contrib => {
+                        self.expect_token(&[TokenType::Comma])?;
                         let (_, base) = self.expect_int()?;
                         self.expect_token(&[TokenType::Comma])?;
                         let contributions_a = self.parse_ss_list::<15>()?;
                         self.expect_token(&[TokenType::Comma])?;
                         let contributions_b = self.parse_ss_list::<15>()?;
-                        self.expect_token(&[TokenType::Comma])?;
                         let mut table = Box::new([0u8; 256]);
                         for a in 0..16 {
                             for b in 0..16 {
@@ -1101,13 +1242,39 @@ impl Parser {
                                     );
                             }
                         }
-                        NodeType::AnalogLut2 {
+                        (
                             table,
-                            contributions: Some((base as u8, contributions_a, contributions_b)),
-                        }
+                            vec![Lut2Stage::Contributions {
+                                base: base as u8,
+                                contributions_a,
+                                contributions_b,
+                            }],
+                        )
                     }
                     _ => unreachable!(),
                 };
+                // Further one-input stages, then compose the table.
+                if !sampled {
+                    for _ in 1..delay.max(1) {
+                        self.expect_token(&[TokenType::Comma])?;
+                        let (_, base) = self.expect_int()?;
+                        self.expect_token(&[TokenType::Comma])?;
+                        let (_, decay) = self.expect_int()?;
+                        self.expect_token(&[TokenType::Comma])?;
+                        let contributions = self.parse_ss_list::<15>()?;
+                        let stage = Lut1Stage {
+                            base: base as u8,
+                            contributions,
+                            decay: decay as u8,
+                        };
+                        let stage_table = stage.table();
+                        for entry in table.iter_mut() {
+                            *entry = stage_table[entry.saturating_sub(decay as u8) as usize];
+                        }
+                        stages.push(Lut2Stage::Lut1(stage));
+                    }
+                }
+                self.expect_token(&[TokenType::Comma])?;
                 let mut inputs = self.parse_input_list(LinkType::Default)?;
                 self.expect_token(&[TokenType::Comma])?;
                 inputs.append(&mut self.parse_input_list(LinkType::Side)?);
@@ -1115,7 +1282,12 @@ impl Parser {
                     name,
                     inputs,
                     node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
-                    node_ty,
+                    node_ty: NodeType::AnalogLut2 {
+                        table,
+                        stages,
+                        delay,
+                        sampled,
+                    },
                 }
             }
             ComponentType::LoopMemory => {
@@ -1127,20 +1299,60 @@ impl Parser {
                 let mut slots = Vec::new();
                 loop {
                     let (_, value) = self.expect_int()?;
-                    slots.push(value > 0);
+                    slots.push(value as u8);
                     let comma_or_bracket =
                         self.expect_token(&[TokenType::Comma, TokenType::RightBracket])?;
                     if comma_or_bracket.ty == TokenType::RightBracket {
                         break;
                     }
                 }
+                // Legacy form ends here: boolean slots, identity
+                // transform, group 0, read port. New form continues
+                // with transform, group, write offset, inputs.
+                let (slots, transform, group, write_offset, inputs) = if matches!(
+                    self.tokens.peek().map(|token| &token.ty),
+                    Some(TokenType::Comma)
+                ) {
+                    self.expect_token(&[TokenType::Comma])?;
+                    let transform = self.parse_ss_list::<16>()?;
+                    self.expect_token(&[TokenType::Comma])?;
+                    let (_, group) = self.expect_int()?;
+                    self.expect_token(&[TokenType::Comma])?;
+                    let write_offset = if matches!(
+                        self.tokens.peek().map(|token| &token.ty),
+                        Some(TokenType::None)
+                    ) {
+                        self.expect_token(&[TokenType::None])?;
+                        None
+                    } else {
+                        let (_, write_offset) = self.expect_int()?;
+                        Some(write_offset as u16)
+                    };
+                    self.expect_token(&[TokenType::Comma])?;
+                    let inputs = self.parse_input_list(LinkType::Default)?;
+                    (slots, transform, group, write_offset, inputs)
+                } else {
+                    (
+                        slots
+                            .into_iter()
+                            .map(|value| if value > 0 { 15 } else { 0 })
+                            .collect(),
+                        core::array::from_fn(|x| x as u8),
+                        0,
+                        None,
+                        Vec::new(),
+                    )
+                };
                 ast::Component {
                     name,
-                    inputs: Vec::new(),
+                    inputs,
                     node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
                     node_ty: NodeType::LoopMemory {
                         slots: slots.into_boxed_slice(),
                         offset: offset as u16,
+                        group,
+                        write_offset,
+                        transform,
                     },
                 }
             }

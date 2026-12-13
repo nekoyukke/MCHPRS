@@ -1,0 +1,570 @@
+//! # [`ConeAbstract`]
+//!
+//! Abstracts a marker-delimited component cone into sampled LUT
+//! nodes. Input ports (`in:<name>:<type>`, one or two) and output
+//! ports (`out:<name>:<type>`) bound the cone; the interior is the
+//! set of nodes on paths from an input port to an output port.
+//!
+//! The interior must be a levelized comparator cone: comparators,
+//! constants, and already-sampled LUTs, no cycles, no pending ticks,
+//! no taps to the outside, and every path from an input to a node
+//! must have the same total delay. The cone function is then
+//! enumerated over all input strengths (16 or 256 combinations),
+//! fitted to a known formula when possible (`a + b`, `a - b`, logic
+//! operations, ...), and replaced by one sampled `AnalogLut1` /
+//! `AnalogLut2` per output port with the cone's delay. Sampled
+//! semantics match comparator cones: input is sampled at tick time
+//! and short pulses are not extended.
+//!
+//! Equivalence checks before replacing: the interior's current
+//! outputs must match the enumerated function at the current input
+//! strengths (no transient in flight), input type groups are checked
+//! against the table (recorded on the port annotation; the full
+//! table is exact regardless), and output ports are marked verified
+//! once their delivered strengths have been enumerated. Anything
+//! that does not check out is left alone.
+
+use crate::compile_graph::{
+    Annotations, CompileGraph, CompileLink, CompileNode, Direction, LinkType, NodeIdx, NodeState,
+    NodeType,
+};
+use crate::passes::{AnalysisInfos, Pass};
+use crate::{CompilerInput, CompilerOptions};
+use mchprs_blocks::blocks::ComparatorMode;
+use mchprs_world::World;
+use rustc_hash::{FxHashMap, FxHashSet};
+use tracing::trace;
+
+pub struct ConeAbstract;
+
+impl<W: World> Pass<W> for ConeAbstract {
+    fn run_pass(
+        &self,
+        graph: &mut CompileGraph,
+        _: &CompilerOptions,
+        _: &CompilerInput<'_, W>,
+        _: &mut AnalysisInfos,
+    ) {
+        if try_abstract_cone(graph) {
+            trace!("ConeAbstract replaced a marker-delimited cone");
+        }
+    }
+
+    fn status_message(&self) -> &'static str {
+        "Abstracting marker-delimited cones"
+    }
+
+    fn driver_key(&self) -> &'static str {
+        "cone-abstract"
+    }
+}
+
+fn comparator_output(mode: ComparatorMode, input: u8, side: u8) -> u8 {
+    match mode {
+        ComparatorMode::Compare => {
+            if input >= side {
+                input
+            } else {
+                0
+            }
+        }
+        ComparatorMode::Subtract => input.saturating_sub(side),
+    }
+}
+
+fn node_delay(ty: &NodeType) -> Option<u8> {
+    match ty {
+        NodeType::Comparator {
+            facing_diode: false,
+            ..
+        } => Some(1),
+        NodeType::Constant => Some(0),
+        NodeType::AnalogLut1 {
+            delay,
+            sampled: true,
+            ..
+        } => Some(*delay),
+        NodeType::AnalogLut2 {
+            delay,
+            sampled: true,
+            ..
+        } => Some(*delay),
+        _ => None,
+    }
+}
+
+/// Evaluate one interior node from predecessor values.
+fn eval_node(graph: &CompileGraph, idx: NodeIdx, values: &FxHashMap<NodeIdx, u8>) -> Option<u8> {
+    let mut default_input = 0u8;
+    let mut side_input = 0u8;
+    for edge in graph.edges(idx, Direction::Incoming) {
+        let value = values.get(&edge.source())?.saturating_sub(edge.weight().ss);
+        match edge.weight().ty {
+            LinkType::Default => default_input = default_input.max(value),
+            LinkType::Side => side_input = side_input.max(value),
+        }
+    }
+    Some(match &graph[idx].ty {
+        NodeType::Comparator {
+            mode, far_input, ..
+        } => {
+            let input = match far_input {
+                Some(far) if default_input < 15 => *far,
+                _ => default_input,
+            };
+            comparator_output(*mode, input, side_input)
+        }
+        NodeType::Constant => graph[idx].state.output_strength,
+        NodeType::AnalogLut1 { table, .. } => table[default_input as usize],
+        NodeType::AnalogLut2 { table, .. } => {
+            table[default_input as usize * 16 + side_input as usize]
+        }
+        _ => return None,
+    })
+}
+
+pub fn try_abstract_cone(graph: &mut CompileGraph) -> bool {
+    // Collect ports, inputs sorted by name for a stable a/b order.
+    let mut inputs: Vec<NodeIdx> = Vec::new();
+    let mut outputs: Vec<NodeIdx> = Vec::new();
+    for idx in graph.node_indices() {
+        if let Some(port) = &graph[idx].annotations.port {
+            if port.is_input {
+                inputs.push(idx);
+            } else {
+                outputs.push(idx);
+            }
+        }
+    }
+    if inputs.is_empty() || inputs.len() > 2 || outputs.is_empty() {
+        return false;
+    }
+    inputs.sort_by_key(|idx| graph[*idx].annotations.port.as_ref().unwrap().name.clone());
+    let input_set: FxHashSet<NodeIdx> = inputs.iter().copied().collect();
+    let output_set: FxHashSet<NodeIdx> = outputs.iter().copied().collect();
+    if !input_set.is_disjoint(&output_set) {
+        return false;
+    }
+
+    // Interior: forward-reachable from inputs and backward-reachable
+    // to outputs, excluding the ports themselves.
+    let mut forward: FxHashSet<NodeIdx> = FxHashSet::default();
+    let mut stack: Vec<NodeIdx> = inputs.clone();
+    while let Some(idx) = stack.pop() {
+        for next in graph.neighbors(idx, Direction::Outgoing) {
+            if !input_set.contains(&next) && forward.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    let mut backward: FxHashSet<NodeIdx> = FxHashSet::default();
+    let mut stack: Vec<NodeIdx> = outputs.clone();
+    while let Some(idx) = stack.pop() {
+        for prev in graph.neighbors(idx, Direction::Incoming) {
+            if !output_set.contains(&prev) && backward.insert(prev) {
+                stack.push(prev);
+            }
+        }
+    }
+    let interior: FxHashSet<NodeIdx> = forward
+        .intersection(&backward)
+        .copied()
+        .filter(|idx| !output_set.contains(idx))
+        .collect();
+    if interior.is_empty() || interior.len() <= outputs.len() {
+        return false;
+    }
+
+    // Validate interior nodes and boundary edges.
+    for &idx in &interior {
+        let node = &graph[idx];
+        if node.is_input || node.is_output || node.state.pending_tick {
+            return false;
+        }
+        if node_delay(&node.ty).is_none() {
+            return false;
+        }
+        for edge in graph.edges(idx, Direction::Incoming) {
+            let source = edge.source();
+            if !interior.contains(&source) && !input_set.contains(&source) {
+                return false;
+            }
+        }
+        for edge in graph.edges(idx, Direction::Outgoing) {
+            let target = edge.target();
+            if !interior.contains(&target) && !output_set.contains(&target) {
+                return false;
+            }
+        }
+    }
+
+    // Levelize: level(node) = level(predecessor) + delay(node) must
+    // agree on every path (constants are available at every level).
+    let mut levels: FxHashMap<NodeIdx, u8> = FxHashMap::default();
+    for &idx in &inputs {
+        levels.insert(idx, 0);
+    }
+    let mut remaining: Vec<NodeIdx> = interior.iter().copied().collect();
+    let mut ordered: Vec<NodeIdx> = Vec::new();
+    while !remaining.is_empty() {
+        let mut progress = false;
+        remaining.retain(|&idx| {
+            let delay = node_delay(&graph[idx].ty).unwrap();
+            let mut level: Option<u8> = None;
+            for edge in graph.edges(idx, Direction::Incoming) {
+                let source = edge.source();
+                if graph[source].ty == NodeType::Constant && interior.contains(&source) {
+                    continue;
+                }
+                let Some(&pred_level) = levels.get(&source) else {
+                    return true; // predecessor not levelized yet
+                };
+                let candidate = pred_level.saturating_add(delay);
+                match level {
+                    None => level = Some(candidate),
+                    Some(existing) if existing != candidate => {
+                        level = Some(u8::MAX); // inconsistent marker
+                    }
+                    _ => {}
+                }
+            }
+            match level {
+                Some(u8::MAX) => {
+                    levels.insert(idx, u8::MAX);
+                    ordered.push(idx);
+                    progress = true;
+                    false
+                }
+                Some(level) => {
+                    levels.insert(idx, level);
+                    ordered.push(idx);
+                    progress = true;
+                    false
+                }
+                None => {
+                    // Only constant predecessors (or none): level is
+                    // its own delay from the inputs' time origin.
+                    levels.insert(idx, delay);
+                    ordered.push(idx);
+                    progress = true;
+                    false
+                }
+            }
+        });
+        if !progress {
+            return false; // cycle
+        }
+    }
+    if levels.values().any(|level| *level == u8::MAX) {
+        return false;
+    }
+    ordered.sort_by_key(|idx| levels[idx]);
+
+    // Per-output delay and link type of the cone contribution.
+    struct OutputPlan {
+        idx: NodeIdx,
+        delay: u8,
+        link_ty: LinkType,
+        table: Vec<u8>,
+    }
+    let mut plans: Vec<OutputPlan> = Vec::new();
+    for &out_idx in &outputs {
+        let mut delay: Option<u8> = None;
+        let mut link_ty: Option<LinkType> = None;
+        for edge in graph.edges(out_idx, Direction::Incoming) {
+            let source = edge.source();
+            if !interior.contains(&source) && !input_set.contains(&source) {
+                continue; // external contribution to the sink stays
+            }
+            let source_level = levels[&source];
+            match delay {
+                None => delay = Some(source_level),
+                Some(existing) if existing != source_level => return false,
+                _ => {}
+            }
+            match link_ty {
+                None => link_ty = Some(edge.weight().ty),
+                Some(existing) if existing != edge.weight().ty => return false,
+                _ => {}
+            }
+        }
+        let (Some(delay), Some(link_ty)) = (delay, link_ty) else {
+            return false;
+        };
+        if delay == 0 {
+            return false;
+        }
+        plans.push(OutputPlan {
+            idx: out_idx,
+            delay,
+            link_ty,
+            table: Vec::new(),
+        });
+    }
+
+    // Enumerate the cone function over all input strengths.
+    let combos: Vec<(u8, u8)> = if inputs.len() == 1 {
+        (0..16u8).map(|a| (a, 0)).collect()
+    } else {
+        (0..16u8)
+            .flat_map(|a| (0..16u8).map(move |b| (a, b)))
+            .collect()
+    };
+    let evaluate = |graph: &CompileGraph, a: u8, b: u8| -> Option<FxHashMap<NodeIdx, u8>> {
+        let mut values: FxHashMap<NodeIdx, u8> = FxHashMap::default();
+        values.insert(inputs[0], a);
+        if inputs.len() == 2 {
+            values.insert(inputs[1], b);
+        }
+        for &idx in &ordered {
+            // Constants may not be in `ordered` before their users if
+            // they were levelized late; evaluate on demand.
+            if graph[idx].ty == NodeType::Constant {
+                values.insert(idx, graph[idx].state.output_strength);
+                continue;
+            }
+            let value = eval_node(graph, idx, &values)?;
+            values.insert(idx, value);
+        }
+        Some(values)
+    };
+    for plan in &mut plans {
+        for &(a, b) in &combos {
+            let Some(values) = evaluate(graph, a, b) else {
+                return false;
+            };
+            let mut delivered = 0u8;
+            for edge in graph.edges(plan.idx, Direction::Incoming) {
+                let source = edge.source();
+                if interior.contains(&source) || input_set.contains(&source) {
+                    delivered = delivered.max(values[&source].saturating_sub(edge.weight().ss));
+                }
+            }
+            plan.table.push(delivered);
+        }
+    }
+
+    // Initial-state consistency: current interior outputs must match
+    // the function at the current input strengths.
+    let current_a = graph[inputs[0]].state.output_strength.min(15);
+    let current_b = if inputs.len() == 2 {
+        graph[inputs[1]].state.output_strength.min(15)
+    } else {
+        0
+    };
+    let Some(current_values) = evaluate(graph, current_a, current_b) else {
+        return false;
+    };
+    for &idx in &interior {
+        if graph[idx].state.output_strength != current_values[&idx] {
+            return false;
+        }
+    }
+
+    // Type checks, recorded on the port annotations. The full table
+    // is exact for every input value, so a violated input group does
+    // not block replacement; it is recorded as unverified.
+    for (input_index, &idx) in inputs.iter().enumerate() {
+        let respects = {
+            let port = graph[idx].annotations.port.as_ref().unwrap();
+            plans.iter().all(|plan| {
+                (0..16u8).all(|x| {
+                    (0..16u8).all(|y| {
+                        if !port.signal_type.equivalent(x, y) {
+                            return true;
+                        }
+                        if inputs.len() == 1 {
+                            plan.table[x as usize] == plan.table[y as usize]
+                        } else if input_index == 0 {
+                            (0..16).all(|b| {
+                                plan.table[x as usize * 16 + b] == plan.table[y as usize * 16 + b]
+                            })
+                        } else {
+                            (0..16).all(|a| {
+                                plan.table[a * 16 + x as usize] == plan.table[a * 16 + y as usize]
+                            })
+                        }
+                    })
+                })
+            })
+        };
+        graph[idx].annotations.port.as_mut().unwrap().verified = Some(respects);
+    }
+
+    // Replace: one sampled LUT per output port.
+    for plan in plans {
+        let initial = {
+            let index = if inputs.len() == 1 {
+                current_a as usize
+            } else {
+                current_a as usize * 16 + current_b as usize
+            };
+            plan.table[index]
+        };
+        let ty = if inputs.len() == 1 {
+            let mut table = [0u8; 16];
+            table.copy_from_slice(&plan.table);
+            NodeType::AnalogLut1 {
+                table,
+                stages: Vec::new(),
+                delay: plan.delay,
+                sampled: true,
+            }
+        } else {
+            let mut table = Box::new([0u8; 256]);
+            table.copy_from_slice(&plan.table);
+            NodeType::AnalogLut2 {
+                table,
+                stages: Vec::new(),
+                delay: plan.delay,
+                sampled: true,
+            }
+        };
+        let lut = graph.add_node(CompileNode {
+            ty,
+            block: Default::default(),
+            name: None,
+            state: NodeState::comparator(initial > 0, initial),
+            is_input: false,
+            is_output: false,
+            annotations: Annotations::default(),
+        });
+        graph.add_edge(inputs[0], lut, CompileLink::default(0));
+        if inputs.len() == 2 {
+            graph.add_edge(inputs[1], lut, CompileLink::side(0));
+        }
+        graph.add_edge(lut, plan.idx, CompileLink::new(plan.link_ty, 0));
+        graph[plan.idx].annotations.port.as_mut().unwrap().verified = Some(true);
+    }
+    for idx in interior {
+        graph.remove_node(idx);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analog_formula::AnalogFormula;
+    use crate::compile_graph::PortAnnotation;
+    use crate::signal_type::SignalTypeRegistry;
+
+    fn node(ty: NodeType, state: NodeState) -> CompileNode {
+        CompileNode {
+            ty,
+            block: Default::default(),
+            name: None,
+            state,
+            is_input: false,
+            is_output: false,
+            annotations: Annotations::default(),
+        }
+    }
+
+    fn port(name: &str, is_input: bool, ty: &str) -> PortAnnotation {
+        PortAnnotation {
+            name: name.to_owned(),
+            is_input,
+            type_name: ty.to_owned(),
+            signal_type: SignalTypeRegistry::default().get(ty).unwrap().clone(),
+            verified: None,
+        }
+    }
+
+    fn comparator(mode: ComparatorMode, output: u8) -> CompileNode {
+        node(
+            NodeType::Comparator {
+                mode,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(output > 0, output),
+        )
+    }
+
+    /// a - b cone: subtract comparator then compare identity stage,
+    /// delay 2, feeding a lamp marked out:y.
+    fn sub_cone(a: u8, b: u8) -> (CompileGraph, NodeIdx, NodeIdx, NodeIdx) {
+        let mut graph = CompileGraph::default();
+        let mut in_a = comparator(ComparatorMode::Compare, a);
+        in_a.annotations.port = Some(port("a", true, "Analog"));
+        in_a.is_input = true;
+        let a_idx = graph.add_node(in_a);
+        let mut in_b = comparator(ComparatorMode::Compare, b);
+        in_b.annotations.port = Some(port("b", true, "Analog"));
+        in_b.is_input = true;
+        let b_idx = graph.add_node(in_b);
+        let sub = graph.add_node(comparator(ComparatorMode::Subtract, a.saturating_sub(b)));
+        let identity = graph.add_node(comparator(ComparatorMode::Compare, a.saturating_sub(b)));
+        let mut lamp = node(NodeType::Lamp, NodeState::simple(a > b));
+        lamp.annotations.port = Some(port("y", false, "Bool"));
+        lamp.is_output = true;
+        let lamp_idx = graph.add_node(lamp);
+        graph.add_edge(a_idx, sub, CompileLink::default(0));
+        graph.add_edge(b_idx, sub, CompileLink::side(0));
+        graph.add_edge(sub, identity, CompileLink::default(0));
+        graph.add_edge(identity, lamp_idx, CompileLink::default(0));
+        (graph, a_idx, b_idx, lamp_idx)
+    }
+
+    #[test]
+    fn sub_cone_abstracts_to_sampled_formula_lut() {
+        let (mut graph, _a, _b, lamp) = sub_cone(9, 5);
+        assert!(try_abstract_cone(&mut graph));
+        let luts: Vec<_> = graph
+            .all_node_weights()
+            .filter_map(|node| match &node.ty {
+                NodeType::AnalogLut2 {
+                    table,
+                    delay,
+                    sampled,
+                    ..
+                } => Some((table.clone(), *delay, *sampled)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(luts.len(), 1);
+        assert_eq!(luts[0].1, 2);
+        assert!(luts[0].2);
+        assert_eq!(
+            AnalogFormula::fit(&luts[0].0),
+            Some(AnalogFormula::SubFloor)
+        );
+        assert_eq!(
+            graph[lamp].annotations.port.as_ref().unwrap().verified,
+            Some(true)
+        );
+        // Interior comparators are gone; ports remain.
+        assert_eq!(graph.node_count(), 4);
+    }
+
+    #[test]
+    fn cone_with_inconsistent_initial_state_is_rejected() {
+        let (mut graph, _a, _b, _lamp) = sub_cone(9, 5);
+        // Corrupt an interior output: transient in flight.
+        for idx in graph.node_indices().collect::<Vec<_>>() {
+            if graph[idx].annotations.port.is_none()
+                && matches!(graph[idx].ty, NodeType::Comparator { .. })
+            {
+                graph[idx].state.output_strength = 3;
+                break;
+            }
+        }
+        assert!(!try_abstract_cone(&mut graph));
+    }
+
+    #[test]
+    fn cone_with_external_tap_is_rejected() {
+        let (mut graph, _a, _b, _lamp) = sub_cone(9, 5);
+        let extra = graph.add_node(node(NodeType::Lamp, NodeState::simple(false)));
+        let interior = graph
+            .node_indices()
+            .find(|idx| {
+                graph[*idx].annotations.port.is_none()
+                    && matches!(graph[*idx].ty, NodeType::Comparator { .. })
+            })
+            .unwrap();
+        graph.add_edge(interior, extra, CompileLink::default(0));
+        assert!(!try_abstract_cone(&mut graph));
+    }
+}

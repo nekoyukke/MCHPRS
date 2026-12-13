@@ -97,6 +97,10 @@ pub struct Plot {
 }
 
 pub struct PlotWorld {
+    /// Signal type definitions embedded in the last pasted schematic
+    /// (`RedpilerTypes` metadata). The server config file overrides
+    /// these by name when redpiler compiles.
+    pub redpiler_types: Option<String>,
     pub x: i32,
     pub z: i32,
     pub chunks: Vec<Chunk>,
@@ -701,7 +705,21 @@ impl Plot {
         self.last_world_send_time = Instant::now();
     }
 
-    fn start_redpiler(&mut self, options: CompilerOptions) {
+    fn start_redpiler(&mut self, mut options: CompilerOptions) {
+        // Signal types: built-ins, then schematic-embedded definitions,
+        // then the server config file overriding by name.
+        let mut registry = mchprs_redpiler::signal_type::SignalTypeRegistry::default();
+        if let Some(embedded) = &self.world.redpiler_types {
+            if let Err(e) = registry.load_definitions(embedded) {
+                debug!("ignoring bad embedded RedpilerTypes: {e}");
+            }
+        }
+        if let Err(e) = registry.load_config_file(std::path::Path::new(
+            &crate::config::CONFIG.redpiler_types_file,
+        )) {
+            debug!("ignoring bad redpiler types config: {e}");
+        }
+        options.signal_types = registry;
         debug!("Starting redpiler");
         self.scoreboard
             .set_redpiler_state(&self.players, RedpilerState::Compiling);
@@ -1171,6 +1189,7 @@ impl Plot {
             error!("Note: it most likely came from a server running plot scale {}, this server is running a plot scale of {}", possible_scale, PLOT_SCALE);
         }
         let world = PlotWorld {
+            redpiler_types: None,
             x,
             z,
             chunks,

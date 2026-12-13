@@ -237,6 +237,9 @@ pub(super) fn execute_paste(ctx: CommandExecuteContext<'_>) {
             offset_z + cb.size_z as i32 - 1,
         );
         capture_undo(ctx.plot, ctx.player, first_pos, second_pos);
+        if cb.redpiler_types.is_some() {
+            ctx.plot.redpiler_types = cb.redpiler_types.clone();
+        }
         paste_clipboard(ctx.plot, cb, pos, ctx.has_flag('a'));
         if ctx.has_flag('u') {
             update(ctx.plot, first_pos, second_pos);

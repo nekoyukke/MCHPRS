@@ -26,19 +26,19 @@
 //! folding strictly reduces the node count.
 //!
 //! The LUT node simulates one virtual delay-1 repeater per input
-//! threshold (see `contributions` on [`NodeType::AnalogLut1`]), so short
-//! pulses are extended and short notches swallowed per threshold, and
-//! even steady-state-dominated repeaters contribute during transients
-//! exactly as in the original layer. The remaining non-equivalence is
-//! tick priority: all virtual repeaters share the LUT node's single
-//! scheduler entry, so the intermediate output between depowering
-//! (Higher) and powering (High) ticks within one tick is not exposed to
-//! downstream nodes, and an entry scheduled at High keeps that priority
-//! even if a depowering threshold is noticed afterwards.
+//! threshold, so short pulses are extended and short notches swallowed
+//! per threshold, and even steady-state-dominated repeaters contribute
+//! during transients exactly as in the original layer. Depowering and
+//! powering thresholds fire as separate scheduler entries at `Higher`
+//! and `High` priority, so the intermediate output within a tick is
+//! exposed downstream as in the original layer. Chains of LUT nodes
+//! (n repeater layers in series) compose into one node whose stage
+//! pipeline is the concatenation of the layers, with the table
+//! composed as `f_n ∘ … ∘ f_1` and total delay `n`.
 
 use crate::compile_graph::{
-    Annotations, CompileGraph, CompileLink, CompileNode, Direction, LinkType, NodeIdx, NodeState,
-    NodeType,
+    Annotations, CompileGraph, CompileLink, CompileNode, Direction, LinkType, Lut1Stage, Lut2Stage,
+    NodeIdx, NodeState, NodeType,
 };
 use crate::passes::{AnalysisInfos, Pass};
 use crate::{CompilerInput, CompilerOptions};
@@ -79,6 +79,13 @@ impl<W: World> Pass<W> for AnalogLut {
             total_merged += 1;
         }
         trace!("AnalogLut merged {} LUT pairs", total_merged);
+
+        // Chains of LUT nodes compose into one staged node (delay:n).
+        let mut total_composed = 0;
+        while try_compose_chain(graph) {
+            total_composed += 1;
+        }
+        trace!("AnalogLut composed {} LUT chains", total_composed);
     }
 
     fn status_message(&self) -> &'static str {
@@ -233,7 +240,13 @@ fn try_fold_source(graph: &mut CompileGraph, source: NodeIdx) -> usize {
         let lut = graph.add_node(CompileNode {
             ty: NodeType::AnalogLut1 {
                 table,
-                contributions,
+                stages: vec![Lut1Stage {
+                    base: 0,
+                    contributions,
+                    decay: 0,
+                }],
+                delay: 1,
+                sampled: false,
             },
             block: Default::default(),
             name: None,
@@ -268,11 +281,18 @@ fn lut1_info(graph: &CompileGraph, idx: NodeIdx) -> Option<Lut1Info> {
     let node = &graph[idx];
     let NodeType::AnalogLut1 {
         table,
-        contributions,
-    } = node.ty
+        stages,
+        delay: 1,
+        sampled: false,
+    } = &node.ty
     else {
         return None;
     };
+    let [stage] = stages.as_slice() else {
+        return None;
+    };
+    let table = *table;
+    let contributions = stage.contributions;
     if !node.is_removable() {
         return None;
     }
@@ -335,7 +355,13 @@ fn try_merge_lut_pair(graph: &mut CompileGraph) -> bool {
             let lut = graph.add_node(CompileNode {
                 ty: NodeType::AnalogLut2 {
                     table,
-                    contributions: Some((base, contributions_a, contributions_b)),
+                    stages: vec![Lut2Stage::Contributions {
+                        base,
+                        contributions_a,
+                        contributions_b,
+                    }],
+                    delay: 1,
+                    sampled: false,
                 },
                 block: Default::default(),
                 name: None,
@@ -351,6 +377,122 @@ fn try_merge_lut_pair(graph: &mut CompileGraph) -> bool {
             graph.remove_node(second.idx);
             return true;
         }
+    }
+    false
+}
+
+/// Compose a chain `A -> B` of LUT nodes into one staged node with
+/// delay `A.delay + B.delay` and table `B.table ∘ A.table`. `A` may be
+/// `AnalogLut1` or `AnalogLut2`; `B` must be a staged `AnalogLut1`
+/// whose only input is `A`. Returns whether a chain was composed.
+fn try_compose_chain(graph: &mut CompileGraph) -> bool {
+    for b_idx in graph.node_indices().collect::<Vec<_>>() {
+        let b_node = &graph[b_idx];
+        let NodeType::AnalogLut1 {
+            table: b_table,
+            stages: b_stages,
+            delay: b_delay,
+            sampled: false,
+        } = &b_node.ty
+        else {
+            continue;
+        };
+        if !b_node.is_removable() || b_stages.is_empty() {
+            continue;
+        }
+        let b_table = *b_table;
+        let b_stages = b_stages.clone();
+        let b_delay = *b_delay;
+        let b_output = b_node.state.output_strength;
+        let b_outgoing: Vec<(NodeIdx, CompileLink)> = graph
+            .edges(b_idx, Direction::Outgoing)
+            .map(|edge| (edge.target(), *edge.weight()))
+            .collect();
+
+        let mut incoming = graph.edges(b_idx, Direction::Incoming);
+        let Some(input) = incoming.next() else {
+            continue;
+        };
+        if incoming.next().is_some() || input.weight().ty != LinkType::Default {
+            continue;
+        }
+        let a_idx = input.source();
+        let decay = input.weight().ss;
+        if a_idx == b_idx || !graph[a_idx].is_removable() {
+            continue;
+        }
+        // A must feed only B.
+        let a_outgoing: Vec<NodeIdx> = graph.neighbors(a_idx, Direction::Outgoing).collect();
+        if a_outgoing.len() != 1 || a_outgoing[0] != b_idx {
+            continue;
+        }
+        let a_incoming: Vec<(NodeIdx, CompileLink)> = graph
+            .edges(a_idx, Direction::Incoming)
+            .map(|edge| (edge.source(), *edge.weight()))
+            .collect();
+
+        // B's stages with the A->B link decay folded into the first.
+        let mut tail_stages = b_stages;
+        tail_stages[0].decay = tail_stages[0].decay.saturating_add(decay);
+
+        let composed = match &graph[a_idx].ty {
+            NodeType::AnalogLut1 {
+                table: a_table,
+                stages: a_stages,
+                delay: a_delay,
+                sampled: false,
+            } if !a_stages.is_empty() => {
+                let table: [u8; 16] =
+                    core::array::from_fn(|x| b_table[a_table[x].saturating_sub(decay) as usize]);
+                let mut stages = a_stages.clone();
+                stages.extend(tail_stages);
+                NodeType::AnalogLut1 {
+                    table,
+                    stages,
+                    delay: a_delay.saturating_add(b_delay),
+                    sampled: false,
+                }
+            }
+            NodeType::AnalogLut2 {
+                table: a_table,
+                stages: a_stages,
+                delay: a_delay,
+                sampled: false,
+            } if !a_stages.is_empty() => {
+                let mut table = Box::new([0u8; 256]);
+                for (i, entry) in table.iter_mut().enumerate() {
+                    *entry = b_table[a_table[i].saturating_sub(decay) as usize];
+                }
+                let mut stages = a_stages.clone();
+                stages.extend(tail_stages.into_iter().map(Lut2Stage::Lut1));
+                NodeType::AnalogLut2 {
+                    table,
+                    stages,
+                    delay: a_delay.saturating_add(b_delay),
+                    sampled: false,
+                }
+            }
+            _ => continue,
+        };
+
+        let lut = graph.add_node(CompileNode {
+            ty: composed,
+            block: Default::default(),
+            name: None,
+            state: NodeState::comparator(b_output > 0, b_output),
+            is_input: false,
+            is_output: false,
+            annotations: Annotations::default(),
+        });
+        for (source, link) in a_incoming {
+            graph.add_edge(source, lut, link);
+        }
+        for (target, link) in b_outgoing {
+            graph.add_edge(lut, target, link);
+        }
+        graph.remove_node(a_idx);
+        graph.remove_node(b_idx);
+        return true;
     }
     false
 }
@@ -548,5 +690,44 @@ mod tests {
             }
             lut_output = table[x as usize];
         }
+    }
+
+    #[test]
+    fn lut_chain_composes_to_delay_n() {
+        // source -> identity LUT -> threshold LUT -> sink composes to
+        // one delay-2 node with the composed table and two stages.
+        let mut graph = CompileGraph::default();
+        let source = graph.add_node(comparator(9));
+        let sink = graph.add_node(comparator(0));
+        let identity: [u8; 16] = core::array::from_fn(|x| x as u8);
+        let a = graph.add_node(node(
+            NodeType::analog_lut1(identity),
+            NodeState::comparator(true, 9),
+        ));
+        let threshold: [u8; 16] = core::array::from_fn(|x| if x > 5 { 15 } else { 0 });
+        let b = graph.add_node(node(
+            NodeType::analog_lut1(threshold),
+            NodeState::comparator(true, 15),
+        ));
+        graph.add_edge(source, a, CompileLink::default(0));
+        graph.add_edge(a, b, CompileLink::default(0));
+        graph.add_edge(b, sink, CompileLink::default(0));
+        assert!(try_compose_chain(&mut graph));
+        let luts: Vec<_> = graph
+            .all_node_weights()
+            .filter_map(|node| match &node.ty {
+                NodeType::AnalogLut1 {
+                    table,
+                    stages,
+                    delay,
+                    ..
+                } => Some((*table, stages.len(), *delay)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(luts.len(), 1);
+        assert_eq!(luts[0].0, threshold);
+        assert_eq!(luts[0].1, 2);
+        assert_eq!(luts[0].2, 2);
     }
 }

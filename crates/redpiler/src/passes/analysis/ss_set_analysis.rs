@@ -217,10 +217,7 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
         NodeType::Wire => default_input,
         NodeType::Constant => SSSet::singleton(state.output_strength),
         NodeType::Button | NodeType::Lever | NodeType::PressurePlate => SSSet::BINARY,
-        NodeType::AnalogLut1 {
-            table,
-            contributions,
-        } => {
+        NodeType::AnalogLut1 { table, stages, .. } => {
             // Image of the input set under the table, plus every virtual
             // repeater contribution: a dominated contribution can be the
             // output during a transient even though it is not in the
@@ -231,15 +228,15 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
                     bits |= 1 << table[ss as usize];
                 }
             }
-            for contribution in contributions {
-                bits |= 1 << contribution;
+            for stage in stages {
+                bits |= 1 << stage.base;
+                for contribution in stage.contributions {
+                    bits |= 1 << contribution;
+                }
             }
             SSSet(bits)
         }
-        NodeType::AnalogLut2 {
-            table,
-            contributions,
-        } => {
+        NodeType::AnalogLut2 { table, stages, .. } => {
             let mut bits = 0u16;
             for a in 0..16u8 {
                 if !default_input.contains(a) {
@@ -251,21 +248,41 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
                     }
                 }
             }
-            if let Some((base, contributions_a, contributions_b)) = contributions {
-                bits |= 1 << base;
-                for contribution in contributions_a.iter().chain(contributions_b) {
-                    bits |= 1 << contribution;
+            for stage in stages {
+                match stage {
+                    crate::compile_graph::Lut2Stage::Contributions {
+                        base,
+                        contributions_a,
+                        contributions_b,
+                    } => {
+                        bits |= 1 << base;
+                        for contribution in contributions_a.iter().chain(contributions_b) {
+                            bits |= 1 << contribution;
+                        }
+                    }
+                    crate::compile_graph::Lut2Stage::Lut1(stage) => {
+                        bits |= 1 << stage.base;
+                        for contribution in stage.contributions {
+                            bits |= 1 << contribution;
+                        }
+                    }
+                    crate::compile_graph::Lut2Stage::ThresholdBank => {}
                 }
             }
             SSSet(bits)
         }
-        NodeType::LoopMemory { slots, .. } => {
-            let mut bits = 0u16;
-            if slots.iter().any(|slot| !slot) {
-                bits |= 1 << 0;
-            }
-            if slots.iter().any(|slot| *slot) {
-                bits |= 1 << 15;
+        NodeType::LoopMemory {
+            slots, transform, ..
+        } => {
+            // Any slot value, transformed any number of laps, plus a
+            // possible written 15.
+            let mut bits = 1u16 << 15;
+            for slot in slots.iter() {
+                let mut value = *slot;
+                for _ in 0..16 {
+                    bits |= 1 << value;
+                    value = transform[value as usize];
+                }
             }
             SSSet(bits)
         }

@@ -19,3 +19,17 @@ test(@ring_input) circuit @ring {
   %r2 = repeater 1, false, false, false, [%r1:0], []
   %r3 = repeater 1, false, false, true, [%r2:0], []
 }
+
+# Loop memory ports round-trip through RIL: a read port and a write
+# port sharing group 7, identity transform.
+circuit @ports_input {
+  %lever = lever false
+  %read = loop_memory 0, 0, [0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 7, none, []
+  %write = loop_memory 0, 0, [0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 7, 0, [%lever:0]
+}
+
+test(@ports_input) circuit @ports {
+  %lever = lever false
+  %read = loop_memory 0, 0, [0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 7, none, []
+  %write = loop_memory 0, 0, [0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 7, 0, [%lever:0]
+}

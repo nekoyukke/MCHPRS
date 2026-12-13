@@ -216,7 +216,7 @@ fn parse_strength(text: &str) -> Result<u8> {
 /// A set of named signal types. Starts with the built-in `Bool` and
 /// `Analog`; definitions from schematic metadata and then from the
 /// config file override earlier ones by name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalTypeRegistry {
     types: BTreeMap<String, SignalType>,
 }

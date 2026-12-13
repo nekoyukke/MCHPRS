@@ -58,6 +58,13 @@ pub struct CompilerOptions {
     pub backend_variant: BackendVariant,
     /// A comma separated list of passes to run. This can only be used by the rilc driver.
     pub passes: Option<String>,
+    /// Signal type definitions for port markers. Built by the caller
+    /// from schematic-embedded definitions overridden by the server
+    /// config file; `--types-file=<path>` loads more definitions.
+    pub signal_types: signal_type::SignalTypeRegistry,
+    /// Explicit port markers (position, marker), in addition to marker
+    /// signs found in the world. Used by schematic paste and tests.
+    pub port_markers: Vec<(BlockPos, signal_type::PortMarker)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
@@ -71,6 +78,15 @@ impl CompilerOptions {
         if option.starts_with("--") {
             if let Some(passes_str) = option.strip_prefix("--passes=") {
                 self.passes = Some(passes_str.to_owned());
+                return;
+            }
+            if let Some(types_path) = option.strip_prefix("--types-file=") {
+                if let Err(e) = self
+                    .signal_types
+                    .load_config_file(std::path::Path::new(types_path))
+                {
+                    warn!("failed to load signal types: {e}");
+                }
                 return;
             }
 
@@ -288,6 +304,8 @@ mod tests {
             print_before_backend: false,
             backend_variant: BackendVariant::default(),
             passes: None,
+            signal_types: signal_type::SignalTypeRegistry::default(),
+            port_markers: Vec::new(),
         };
         let options = CompilerOptions::parse(input);
 
