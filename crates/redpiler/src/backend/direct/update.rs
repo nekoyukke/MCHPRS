@@ -164,16 +164,24 @@ pub(super) fn update_node(
                         let state = &lut_loop_states[reader_id];
                         (state.node_index, state.offset)
                     };
-                    if !lut_loop_states[reader_id].claim_wakeup(tick_gen.wrapping_add(1)) {
+                    let Some(delay) = lut_loop_states[reader_id].write_wake_delay(
+                        &loop_groups[group_index],
+                        write_offset,
+                        tick_gen,
+                    ) else {
+                        continue;
+                    };
+                    if !lut_loop_states[reader_id].claim_wakeup(tick_gen.wrapping_add(delay as u32))
+                    {
                         continue;
                     }
                     let reader = nodes.get(reader_index);
-                    let next =
-                        loop_groups[group_index].output_at(reader_offset, tick_gen.wrapping_add(1));
+                    let next = loop_groups[group_index]
+                        .output_at(reader_offset, tick_gen.wrapping_add(delay as u32));
                     let priority =
                         lut_loop_states[reader_id].wake_priority(next, nodes[reader].output_power);
                     let node = &mut nodes[reader];
-                    schedule_tick(scheduler, reader, node, 1, priority);
+                    schedule_tick(scheduler, reader, node, delay, priority);
                 }
             };
             if input_power == 0 && !analog && last_write_gen == Some(tick_gen) {

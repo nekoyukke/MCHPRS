@@ -656,7 +656,7 @@ mod tests {
         // During generation 1, before the entry fires, a further rise to
         // 15 is noticed: thresholds above 5 are due at generation 2, not
         // at the entry firing now.
-        assert_eq!(state.update(15, 1), vec![(1, TickPriority::High)]);
+        assert_eq!(&*state.update(15, 1), &[(1, TickPriority::High)]);
         let (output, schedule) = state.tick(15, 1, TickPriority::High).unwrap();
         assert_eq!(output, 5);
         assert!(schedule.is_empty());

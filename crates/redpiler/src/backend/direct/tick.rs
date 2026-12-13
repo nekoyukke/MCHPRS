@@ -138,18 +138,25 @@ impl DirectBackend {
                                 let state = &self.lut_states.loops[reader_id];
                                 (state.node_index, state.offset)
                             };
+                            let Some(delay) = self.lut_states.loops[reader_id].write_wake_delay(
+                                &self.lut_states.loop_groups[group_index],
+                                write_offset,
+                                self.tick_gen,
+                            ) else {
+                                continue;
+                            };
                             if !self.lut_states.loops[reader_id]
-                                .claim_wakeup(self.tick_gen.wrapping_add(1))
+                                .claim_wakeup(self.tick_gen.wrapping_add(delay as u32))
                             {
                                 continue;
                             }
                             let reader = self.nodes.get(reader_index);
                             let next = self.lut_states.loop_groups[group_index]
-                                .output_at(reader_offset, self.tick_gen.wrapping_add(1));
+                                .output_at(reader_offset, self.tick_gen.wrapping_add(delay as u32));
                             let priority = self.lut_states.loops[reader_id]
                                 .wake_priority(next, self.nodes[reader].output_power);
                             let node = &mut self.nodes[reader];
-                            schedule_tick(&mut self.scheduler, reader, node, 1, priority);
+                            schedule_tick(&mut self.scheduler, reader, node, delay, priority);
                         }
                         let node = &mut self.nodes[node_id];
                         schedule_tick(

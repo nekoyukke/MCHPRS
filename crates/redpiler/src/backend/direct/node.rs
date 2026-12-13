@@ -1,6 +1,7 @@
 use crate::analog_formula::AnalogFormula;
 use mchprs_blocks::blocks::ComparatorMode;
 use mchprs_world::TickPriority;
+use smallvec::SmallVec;
 use std::num::NonZeroU8;
 use std::ops::{Index, IndexMut};
 
@@ -199,6 +200,10 @@ pub struct LutStates {
 /// exposed downstream exactly like the original repeater layer.
 pub type Schedule = (usize, TickPriority);
 
+/// Schedules returned by a LUT state update/tick. Almost always
+/// 0-2 entries; inline storage avoids an allocation per event.
+pub type Schedules = SmallVec<[Schedule; 2]>;
+
 /// One pipeline stage of virtual delay-1 repeaters. Threshold `t`
 /// (bit `t` of the masks) powers when the stage input exceeds the
 /// threshold value for `t`. Each virtual repeater follows the exact
@@ -271,7 +276,7 @@ struct EntryBook {
 impl EntryBook {
     fn schedule_batch(
         &mut self,
-        schedules: &mut Vec<Schedule>,
+        schedules: &mut Schedules,
         tick_gen: u32,
         due_gen: u32,
         priority: TickPriority,
@@ -316,7 +321,7 @@ struct DedupBook {
 impl DedupBook {
     fn schedule(
         &mut self,
-        schedules: &mut Vec<Schedule>,
+        schedules: &mut Schedules,
         tick_gen: u32,
         due_gen: u32,
         priority: TickPriority,
@@ -341,7 +346,7 @@ fn notify_stage(
     stage_index: usize,
     stage: &mut BankStage,
     book: &mut EntryBook,
-    schedules: &mut Vec<Schedule>,
+    schedules: &mut Schedules,
     tick_gen: u32,
     thresholds: u32,
     active: impl Fn(u32) -> bool,
@@ -401,7 +406,7 @@ fn fire_stage(
     stage_index: usize,
     stage: &mut BankStage,
     book: &mut EntryBook,
-    schedules: &mut Vec<Schedule>,
+    schedules: &mut Schedules,
     tick_gen: u32,
     depowering: bool,
     batch_id: Option<u64>,
@@ -481,8 +486,8 @@ impl SampledState {
         }
     }
 
-    fn update(&mut self, output: u8, tick_gen: u32) -> Vec<Schedule> {
-        let mut schedules = Vec::new();
+    fn update(&mut self, output: u8, tick_gen: u32) -> Schedules {
+        let mut schedules = Schedules::new();
         if self.last_sampled_output != output || !self.queue.is_empty() {
             self.book.schedule(
                 &mut schedules,
@@ -500,7 +505,7 @@ impl SampledState {
         input: (u8, u8),
         tick_gen: u32,
         eval: impl Fn(u8, u8) -> u8,
-    ) -> (u8, Vec<Schedule>) {
+    ) -> (u8, Schedules) {
         self.book.fired(tick_gen, TickPriority::Normal);
         let sampled_output = eval(input.0, input.1);
         if self.last_sampled_output != sampled_output {
@@ -515,7 +520,7 @@ impl SampledState {
             self.queue.pop_front();
             self.output = value;
         }
-        let mut schedules = Vec::new();
+        let mut schedules = Schedules::new();
         if !self.queue.is_empty() {
             self.book.schedule(
                 &mut schedules,
@@ -632,7 +637,7 @@ impl LutState {
         }
     }
 
-    fn notify(&mut self, index: usize, external: u8, tick_gen: u32, schedules: &mut Vec<Schedule>) {
+    fn notify(&mut self, index: usize, external: u8, tick_gen: u32, schedules: &mut Schedules) {
         let input = self.stage_input(index, external);
         let (stage, bank) = &mut self.stages[index];
         let contributions = stage.contributions;
@@ -648,11 +653,11 @@ impl LutState {
         );
     }
 
-    pub fn update(&mut self, input_power: u8, tick_gen: u32) -> Vec<Schedule> {
+    pub fn update(&mut self, input_power: u8, tick_gen: u32) -> Schedules {
         if let Some(sampled) = &mut self.sampled {
             return sampled.update(self.table[input_power as usize], tick_gen);
         }
-        let mut schedules = Vec::new();
+        let mut schedules = Schedules::new();
         if !self.stages.is_empty() {
             self.notify(0, input_power, tick_gen, &mut schedules);
         }
@@ -664,7 +669,7 @@ impl LutState {
         input_power: u8,
         tick_gen: u32,
         priority: TickPriority,
-    ) -> Option<(u8, Vec<Schedule>)> {
+    ) -> Option<(u8, Schedules)> {
         if let Some(sampled) = &mut self.sampled {
             let table = self.table;
             return Some(sampled.tick((input_power, 0), tick_gen, |a, _| table[a as usize]));
@@ -674,10 +679,10 @@ impl LutState {
         // from a hand-built graph; treating it as powering would
         // fire thresholds early, so just expose the output.
         if priority != TickPriority::Higher && priority != TickPriority::High {
-            return Some((self.output(), Vec::new()));
+            return Some((self.output(), Schedules::new()));
         }
         let depowering = priority == TickPriority::Higher;
-        let mut schedules = Vec::new();
+        let mut schedules = Schedules::new();
         // Fire only the batch whose scheduler entry came up, so a
         // same-priority competitor scheduled between two notices
         // samples the intermediate output. An externally scheduled
@@ -918,7 +923,7 @@ impl Lut2State {
         input_a: u8,
         input_b: u8,
         tick_gen: u32,
-        schedules: &mut Vec<Schedule>,
+        schedules: &mut Schedules,
     ) {
         let scalar = self.scalar_input(index);
         let thresholds = if index == 0 { 30 } else { 15 };
@@ -947,14 +952,14 @@ impl Lut2State {
         );
     }
 
-    pub fn update(&mut self, input_a: u8, input_b: u8, tick_gen: u32) -> Vec<Schedule> {
+    pub fn update(&mut self, input_a: u8, input_b: u8, tick_gen: u32) -> Schedules {
         if self.sampled.is_some() {
             let output = self.eval(input_a, input_b);
             if let Some(sampled) = &mut self.sampled {
                 return sampled.update(output, tick_gen);
             }
         }
-        let mut schedules = Vec::new();
+        let mut schedules = Schedules::new();
         if !self.stages.is_empty() {
             self.notify(0, input_a, input_b, tick_gen, &mut schedules);
         }
@@ -967,7 +972,7 @@ impl Lut2State {
         input_b: u8,
         tick_gen: u32,
         priority: TickPriority,
-    ) -> Option<(u8, Vec<Schedule>)> {
+    ) -> Option<(u8, Schedules)> {
         if self.sampled.is_some() {
             // Split borrows: evaluate through the function field
             // while mutating the sampled state. (Cloning the table
@@ -987,10 +992,10 @@ impl Lut2State {
             }
         }
         if priority != TickPriority::Higher && priority != TickPriority::High {
-            return Some((self.output(), Vec::new()));
+            return Some((self.output(), Schedules::new()));
         }
         let depowering = priority == TickPriority::Higher;
-        let mut schedules = Vec::new();
+        let mut schedules = Schedules::new();
         // Fire only the batch whose scheduler entry came up (see
         // `LutState::tick`).
         let entry = self.book.pop_due(tick_gen, priority);
@@ -1106,6 +1111,11 @@ pub struct LoopGroupState {
     transform_pow2: Vec<[u8; 16]>,
     /// Tape index -> write override for one effective generation.
     overrides: std::collections::BTreeMap<usize, LoopOverride>,
+    /// `Some(v)` if every slot holds `v` (computed once; slots
+    /// never change, writes live in `overrides`). `is_constant`
+    /// runs on every reader wakeup and must not scan the tape.
+    slots_constant: Option<u8>,
+    transform_is_identity: bool,
 }
 
 /// Writes landing on one tape cell at one effective generation.
@@ -1158,12 +1168,19 @@ impl LoopGroupState {
             let last = *pow2.last().unwrap();
             pow2.push(core::array::from_fn(|x| last[last[x] as usize]));
         }
+        let slots_constant = match slots.first() {
+            Some(&first) if slots.iter().all(|slot| *slot == first) => Some(first),
+            _ => None,
+        };
+        let transform_is_identity = transform.iter().enumerate().all(|(x, y)| x as u8 == *y);
         LoopGroupState {
             slots,
             transform,
             invert_period,
             transform_pow2: pow2,
             overrides: Default::default(),
+            slots_constant,
+            transform_is_identity,
         }
     }
 
@@ -1195,18 +1212,17 @@ impl LoopGroupState {
     pub fn is_constant(&self, value: u8) -> bool {
         self.overrides.is_empty()
             && self.transform[value.min(15) as usize] == value
-            && self.slots.iter().all(|slot| *slot == value)
+            && self.slots_constant == Some(value)
             && (self.invert_period == 0 || (value != 0 && value != 15))
+    }
+
+    pub fn is_inverting(&self) -> bool {
+        self.invert_period > 0
     }
 
     fn apply_transform(&self, value: u8, times: u32) -> u8 {
         let mut value = value.min(15);
-        if self
-            .transform
-            .iter()
-            .enumerate()
-            .all(|(x, y)| x as u8 == *y)
-        {
+        if self.transform_is_identity {
             return value;
         }
         let mut times = times;
@@ -1296,6 +1312,27 @@ impl LoopGroupState {
         let effective_gen = tick_gen.wrapping_add(1);
         let tape = (offset as i64 - effective_gen as i64).rem_euclid(period) as usize;
         let existing = self.overrides.get(&tape);
+        // Held idempotent write (Set/Clear/Analog with the same
+        // value) rewriting a cell this writer already forced on an
+        // earlier lap: the resolved value cannot change, so skip
+        // replacing the override (a BTreeMap insert plus a fresh
+        // contributions map every tick for a held write input).
+        // Or/Subtract are not idempotent across laps, and a
+        // transform/inversion makes elapsed time matter.
+        if self.transform_is_identity
+            && self.invert_period == 0
+            && !counterpart
+            && matches!(
+                mode,
+                LoopWriteMode::Set | LoopWriteMode::Clear | LoopWriteMode::Analog
+            )
+            && let Some(over) = existing
+            && over.effective_gen <= tick_gen
+            && over.contributions.len() == 1
+            && over.contributions.get(&(writer, false)) == Some(&(mode, value, false))
+        {
+            return tape;
+        }
         if let Some(over) = existing
             && over.effective_gen == effective_gen
         {
@@ -1500,6 +1537,44 @@ impl LoopState {
                 true
             }
         }
+    }
+
+    pub fn wakeup_gen(&self) -> Option<u32> {
+        self.wakeup_gen
+    }
+
+    /// Delay at which this read port should wake for a write at
+    /// `write_offset` recorded at `tick_gen`, or `None` if an
+    /// already-claimed wakeup will observe it in time. The written
+    /// cell reaches this reader after
+    /// `1 + (offset - write_offset) mod period` ticks; waking
+    /// every reader next tick (the old behaviour) made a held
+    /// write tick every reader every tick. An existing wakeup at
+    /// or before the arrival recomputes the next boundary and
+    /// chains, and arrivals beyond the 15-tick scheduler horizon
+    /// are caught by the periodic recheck chain. Inverting rings
+    /// keep the conservative next-tick wakeup (the counterpart
+    /// cell can change the reader earlier than the direct arrival).
+    pub fn write_wake_delay(
+        &self,
+        group: &LoopGroupState,
+        write_offset: usize,
+        tick_gen: u32,
+    ) -> Option<usize> {
+        let period = group.period();
+        if period == 0 || group.is_inverting() {
+            return Some(1);
+        }
+        let arrival = 1 + (self.offset % period + period - write_offset % period) % period;
+        if let Some(existing) = self.wakeup_gen {
+            if existing.wrapping_sub(tick_gen) <= arrival as u32 {
+                return None;
+            }
+            if arrival > 15 {
+                return None;
+            }
+        }
+        Some(arrival.min(15))
     }
 
     pub fn clear_wakeup(&mut self, wakeup_gen: u32) {

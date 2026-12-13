@@ -842,15 +842,116 @@ fn fuzz_mixed_circuits_equivalence() {
     }
 }
 
-/// Performance measurement (ignored; run with
-/// `cargo test -p mchprs_redpiler perf_measurements -- --ignored --nocapture`).
-/// Representative circuits, plain vs abstracted: node counts and
-/// wall time for 10k ticks with the input toggling every tick.
+/// Performance comparison (ignored; run in release:
+/// `cargo test --release -p mchprs_redpiler perf_measurements -- --ignored --nocapture`).
+///
+/// Three configurations per circuit:
+/// - `plain`: no optimization passes at all,
+/// - `upstream-opt`: the pre-abstraction optimize pipeline
+///   (DedupLinks, ConstantFold, UnreachableOutput, ConstantCoalesce,
+///   Coalesce),
+/// - `abstract`: upstream-opt plus AnalogLut, ConeAbstract,
+///   LoopMemory in pipeline order.
+///
+/// Compile time (passes + backend compile) and tick time are
+/// measured separately. Tick time is the median of 5 runs after a
+/// warmup run; each run rebuilds the backend so state does not leak
+/// between reps. Activity patterns: `dense` toggles inputs every
+/// tick, `sparse` every 100 ticks, `stable` sets inputs once,
+/// `pulse` drives a 1-tick pulse every 16 ticks. Inputs are only
+/// `set_node`d when the value actually changes.
 #[test]
 #[ignore]
 fn perf_measurements() {
-    fn build_backend(mut circuit: Circuit, optimize: bool) -> (DirectBackend, Vec<NodeId>, usize) {
-        if optimize {
+    use crate::passes::analysis::ss_set_analysis::SSSetAnalysis;
+    use crate::passes::opt::coalesce::Coalesce;
+    use crate::passes::opt::constant_coalesce::ConstantCoalesce;
+    use crate::passes::opt::constant_fold::ConstantFold;
+    use crate::passes::opt::dedup_links::DedupLinks;
+    use crate::passes::opt::unreachable_output::UnreachableOutput;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Config {
+        Plain,
+        UpstreamOpt,
+        Abstract,
+    }
+    impl Config {
+        fn name(self) -> &'static str {
+            match self {
+                Config::Plain => "plain",
+                Config::UpstreamOpt => "upstream-opt",
+                Config::Abstract => "abstract",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Activity {
+        Dense,
+        Sparse,
+        Stable,
+        Pulse,
+    }
+    impl Activity {
+        fn name(self) -> &'static str {
+            match self {
+                Activity::Dense => "dense",
+                Activity::Sparse => "sparse",
+                Activity::Stable => "stable",
+                Activity::Pulse => "pulse",
+            }
+        }
+        /// Input value for source `index` at `tick`, or None to
+        /// leave inputs untouched. Sources are phase-shifted so
+        /// two-input circuits (a-b cones) do not degenerate to a
+        /// constant output.
+        fn value(self, tick: u64, index: usize) -> Option<u8> {
+            match self {
+                // Period-7 pattern: a period-2 toggle aliases to
+                // DC through delay-2 stages (repeater+comparator)
+                // and would measure an idle circuit.
+                Activity::Dense => Some([15, 0, 9, 9, 0, 15, 3][((tick as usize) + index * 3) % 7]),
+                Activity::Sparse => {
+                    if tick % 100 == 0 {
+                        Some(if (tick / 100 + index as u64) % 2 == 0 {
+                            15
+                        } else {
+                            0
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Activity::Stable => {
+                    if tick == 0 {
+                        Some([15, 5, 9, 3][index % 4])
+                    } else {
+                        None
+                    }
+                }
+                Activity::Pulse => match (tick + index as u64 * 5) % 16 {
+                    0 => Some(15),
+                    1 => Some(0),
+                    _ => None,
+                },
+            }
+        }
+    }
+
+    struct Built {
+        backend: DirectBackend,
+        sources: Vec<NodeId>,
+        sinks: Vec<NodeId>,
+        nodes: usize,
+        links: usize,
+        compile_time: Duration,
+    }
+
+    fn build(mut circuit: Circuit, config: Config) -> Built {
+        let start = Instant::now();
+        if config != Config::Plain {
             let world = TestWorld::new(1, 1, 1);
             let options = CompilerOptions {
                 optimize: true,
@@ -862,11 +963,21 @@ fn perf_measurements() {
                 ticks: &[],
             };
             let mut infos = AnalysisInfos::default();
-            AnalogLut.run_pass(&mut circuit.graph, &options, &input, &mut infos);
-            ConeAbstract.run_pass(&mut circuit.graph, &options, &input, &mut infos);
-            LoopMemory.run_pass(&mut circuit.graph, &options, &input, &mut infos);
+            let graph = &mut circuit.graph;
+            DedupLinks.run_pass(graph, &options, &input, &mut infos);
+            ConstantFold.run_pass(graph, &options, &input, &mut infos);
+            if config == Config::Abstract {
+                AnalogLut.run_pass(graph, &options, &input, &mut infos);
+                ConeAbstract.run_pass(graph, &options, &input, &mut infos);
+                LoopMemory.run_pass(graph, &options, &input, &mut infos);
+            }
+            SSSetAnalysis.run_pass(graph, &options, &input, &mut infos);
+            UnreachableOutput.run_pass(graph, &options, &input, &mut infos);
+            ConstantCoalesce.run_pass(graph, &options, &input, &mut infos);
+            Coalesce.run_pass(graph, &options, &input, &mut infos);
         }
         let nodes = circuit.graph.node_count();
+        let links = circuit.graph.edge_count();
         let order: Vec<NodeIdx> = circuit.graph.node_indices().collect();
         let sources: Vec<usize> = circuit
             .sources
@@ -882,71 +993,157 @@ fn perf_measurements() {
             Arc::new(TaskMonitor::default()),
         );
         let sources = sources.iter().map(|&i| backend.nodes.get(i)).collect();
-        (backend, sources, nodes)
-    }
-
-    fn measure(name: &str, toggle: bool, build: impl Fn() -> Circuit) {
-        for optimize in [false, true] {
-            let (mut backend, sources, nodes) = build_backend(build(), optimize);
-            let start = std::time::Instant::now();
-            for tick in 0..10_000u32 {
-                let value = if toggle && tick % 2 == 0 { 15 } else { 0 };
-                for &source in &sources {
-                    backend.set_node(source, value > 0, value);
-                }
-                backend.tick();
-            }
-            eprintln!(
-                "perf {name} optimize={optimize} nodes={nodes} 10k ticks in {:?}",
-                start.elapsed()
-            );
+        let sinks: Vec<usize> = circuit
+            .sinks
+            .iter()
+            .map(|idx| order.iter().position(|i| i == idx).unwrap())
+            .collect();
+        let sinks = sinks.iter().map(|&i| backend.nodes.get(i)).collect();
+        Built {
+            backend,
+            sources,
+            sinks,
+            nodes,
+            links,
+            compile_time: start.elapsed(),
         }
     }
 
-    // Analog repeater column: 50 stages of 15 repeaters.
-    measure("analog_column_50", true, || {
-        let mut graph = CompileGraph::default();
-        let source = graph.add_node(comparator(ComparatorMode::Compare, 0));
-        let mut prev = source;
-        let mut prev_output = 0u8;
-        for _ in 0..50 {
+    fn run_ticks(built: &mut Built, activity: Activity, ticks: u64) -> Duration {
+        let start = Instant::now();
+        let mut current: Vec<Option<u8>> = vec![None; built.sources.len()];
+        for tick in 0..ticks {
+            for (index, &source) in built.sources.iter().enumerate() {
+                if let Some(value) = activity.value(tick, index) {
+                    if current[index] != Some(value) {
+                        built.backend.set_node(source, value > 0, value);
+                        current[index] = Some(value);
+                    }
+                }
+            }
+            built.backend.tick();
+        }
+        start.elapsed()
+    }
+
+    fn median(mut values: Vec<Duration>) -> Duration {
+        values.sort();
+        values[values.len() / 2]
+    }
+
+    fn measure(
+        name: &str,
+        ticks: u64,
+        activities: &[Activity],
+        build_circuit: impl Fn() -> Circuit,
+    ) {
+        for &activity in activities {
+            let mut expected_sinks: Option<Vec<u8>> = None;
+            for config in [Config::Plain, Config::UpstreamOpt, Config::Abstract] {
+                // Warmup (also absorbs first-touch allocation).
+                let mut warm = build(build_circuit(), config);
+                run_ticks(&mut warm, activity, ticks / 10);
+                let mut tick_times = Vec::new();
+                let mut compile_times = Vec::new();
+                let (mut nodes, mut links) = (0, 0);
+                for _ in 0..5 {
+                    let mut built = build(build_circuit(), config);
+                    nodes = built.nodes;
+                    links = built.links;
+                    compile_times.push(built.compile_time);
+                    tick_times.push(run_ticks(&mut built, activity, ticks));
+                }
+                // Verify the circuit is not merely dead: sink
+                // outputs after the run must match across configs.
+                let mut check = build(build_circuit(), config);
+                run_ticks(&mut check, activity, ticks);
+                let sink_outputs: Vec<u8> = check
+                    .sinks
+                    .iter()
+                    .map(|id| check.backend.nodes[*id].output_power)
+                    .collect();
+                match &expected_sinks {
+                    None => expected_sinks = Some(sink_outputs),
+                    Some(expected) => assert_eq!(
+                        *expected,
+                        sink_outputs,
+                        "{name} {} {} sink outputs diverged",
+                        activity.name(),
+                        config.name()
+                    ),
+                }
+                let tick_med = median(tick_times);
+                eprintln!(
+                    "perf {name} {} {} nodes={nodes} links={links} compile={:.2?} ticks={ticks} tick_total={:.2?} ns/tick={:.0}",
+                    activity.name(),
+                    config.name(),
+                    median(compile_times),
+                    tick_med,
+                    tick_med.as_nanos() as f64 / ticks as f64,
+                );
+            }
+        }
+    }
+
+    // ---- circuit builders (add to a graph, return sources) ----
+
+    /// Analog input source: lever -> comparator. A bare lever
+    /// driven to intermediate strengths would be illegal (levers
+    /// are binary; Coalesce rightly ignores input link weights
+    /// from binary sources and would fold the layer wrongly), and
+    /// a bare comparator with no inputs would be constant-folded.
+    /// Returns (lever to drive, comparator feeding the circuit).
+    fn source_node(graph: &mut CompileGraph, value: u8) -> (NodeIdx, NodeIdx) {
+        let mut lever = node(CompileNodeType::Lever, NodeState::ss(value));
+        lever.state.powered = value > 0;
+        lever.is_input = true;
+        let lever = graph.add_node(lever);
+        let comp = graph.add_node(comparator(ComparatorMode::Compare, value));
+        graph.add_edge(lever, comp, CompileLink::default(0));
+        (lever, comp)
+    }
+
+    fn add_analog_column(
+        graph: &mut CompileGraph,
+        stages: usize,
+        variant: u8, // 0 full, 1 missing repeaters, 2 branch taps
+    ) -> (Vec<NodeIdx>, Vec<NodeIdx>) {
+        let (source, comp) = source_node(graph, 0);
+        let mut prev = comp;
+        for _ in 0..stages {
             let sink = graph.add_node(comparator(ComparatorMode::Compare, 0));
-            let mut sink_output = 0u8;
             for d in 0..15u8 {
-                let powered = prev_output > d;
-                let r = graph.add_node(repeater(powered));
+                if variant == 1 && d % 3 == 1 {
+                    continue;
+                }
+                let r = graph.add_node(repeater(false));
                 graph.add_edge(prev, r, CompileLink::default(d));
                 graph.add_edge(r, sink, CompileLink::default(14 - d));
-                if powered {
-                    sink_output = sink_output.max(15 - (14 - d));
+                if variant == 2 && d == 7 {
+                    let lamp =
+                        graph.add_node(node(CompileNodeType::Lamp, NodeState::simple(false)));
+                    graph.add_edge(r, lamp, CompileLink::default(0));
                 }
             }
-            graph[sink].state = NodeState::comparator(sink_output > 0, sink_output);
             prev = sink;
-            prev_output = sink_output;
         }
-        Circuit {
-            graph,
-            sources: vec![source],
-            sinks: vec![prev],
-            ticks: Vec::new(),
-        }
-    });
+        (vec![source], vec![prev])
+    }
 
-    // Comparator cone chain: 20 levels between marked ports.
-    measure("cone_chain_20", true, || {
-        let mut graph = CompileGraph::default();
-        let mut in_a = comparator(ComparatorMode::Compare, 9);
-        in_a.annotations.port = Some(port("a", true, "Analog"));
-        in_a.is_input = true;
-        let a = graph.add_node(in_a);
-        let mut in_b = comparator(ComparatorMode::Compare, 5);
-        in_b.annotations.port = Some(port("b", true, "Analog"));
-        in_b.is_input = true;
-        let b = graph.add_node(in_b);
+    fn add_cone(
+        graph: &mut CompileGraph,
+        levels: usize,
+        tag: &str,
+    ) -> (Vec<NodeIdx>, Vec<NodeIdx>) {
+        let (lever_a, a) = source_node(graph, 9);
+        graph[a].annotations.port = Some(port(&format!("a{tag}"), true, "Analog"));
+        graph[a].is_input = true;
+        let (lever_b, b) = source_node(graph, 5);
+        graph[b].annotations.port = Some(port(&format!("b{tag}"), true, "Analog"));
+        graph[b].is_input = true;
         let mut prev = a;
         let mut prev_output = 9u8;
-        for level in 0..20 {
+        for level in 0..levels {
             let mode = if level % 2 == 0 {
                 ComparatorMode::Subtract
             } else {
@@ -966,30 +1163,28 @@ fn perf_measurements() {
             prev_output = output;
         }
         let mut lamp = node(CompileNodeType::Lamp, NodeState::simple(prev_output > 0));
-        lamp.annotations.port = Some(port("y", false, "Bool"));
+        lamp.annotations.port = Some(port(&format!("y{tag}"), false, "Bool"));
         lamp.is_output = true;
         let lamp = graph.add_node(lamp);
         graph.add_edge(prev, lamp, CompileLink::default(0));
-        Circuit {
-            graph,
-            sources: vec![a, b],
-            sinks: vec![lamp],
-            ticks: Vec::new(),
-        }
-    });
+        (vec![lever_a, lever_b], vec![lamp])
+    }
 
-    // Loop memory: 100-repeater ring, long runs, tap + write lever.
-    measure("loop_ring_100_write_toggle", true, || {
-        let n = 100usize;
-        let pattern: Vec<bool> = (0..n).map(|i| i < 50).collect();
-        let mut graph = CompileGraph::default();
-        let mut ticks = Vec::new();
+    fn add_ring(
+        graph: &mut CompileGraph,
+        ticks: &mut Vec<TickEntry>,
+        n: usize,
+        taps: usize,
+        pos_base: i32,
+    ) -> (Vec<NodeIdx>, Vec<NodeIdx>) {
+        // Long runs: first half powered.
+        let pattern: Vec<bool> = (0..n).map(|i| i < n / 2).collect();
         let repeaters: Vec<NodeIdx> = pattern
             .iter()
             .enumerate()
             .map(|(i, powered)| {
                 let mut r = repeater(*powered);
-                let pos = BlockPos::new(i as i32, 0, 0);
+                let pos = BlockPos::new(pos_base + i as i32, 0, 0);
                 r.block.push((pos, 0));
                 let pending = *powered != pattern[(i + n - 1) % n];
                 r.state.pending_tick = pending;
@@ -1014,33 +1209,118 @@ fn perf_measurements() {
                 CompileLink::default(0),
             );
         }
-        let tap = graph.add_node(comparator(ComparatorMode::Compare, 15));
-        graph.add_edge(repeaters[0], tap, CompileLink::default(0));
+        let mut sinks = Vec::new();
+        for t in 0..taps {
+            let at = t * n / taps.max(1);
+            let tap = graph.add_node(comparator(
+                ComparatorMode::Compare,
+                if pattern[at] { 15 } else { 0 },
+            ));
+            graph.add_edge(repeaters[at], tap, CompileLink::default(0));
+            sinks.push(tap);
+        }
         let lever = graph.add_node(node(CompileNodeType::Lever, NodeState::simple(false)));
-        graph.add_edge(lever, repeaters[10], CompileLink::default(0));
+        graph.add_edge(lever, repeaters[n / 10], CompileLink::default(0));
+        (vec![lever], sinks)
+    }
+
+    fn circuit(
+        (sources, sinks): (Vec<NodeIdx>, Vec<NodeIdx>),
+        graph: CompileGraph,
+        ticks: Vec<TickEntry>,
+    ) -> Circuit {
         Circuit {
             graph,
-            sources: vec![lever],
-            sinks: vec![tap],
+            sources,
+            sinks,
             ticks,
         }
+    }
+
+    use Activity::*;
+    let all = [Dense, Sparse, Stable, Pulse];
+
+    for (stages, ticks) in [(10usize, 100_000u64), (50, 50_000), (200, 20_000)] {
+        measure(&format!("analog_column_{stages}"), ticks, &all, || {
+            let mut graph = CompileGraph::default();
+            let io = add_analog_column(&mut graph, stages, 0);
+            circuit(io, graph, Vec::new())
+        });
+    }
+    measure("analog_column_50_missing", 50_000, &[Dense, Sparse], || {
+        let mut graph = CompileGraph::default();
+        let io = add_analog_column(&mut graph, 50, 1);
+        circuit(io, graph, Vec::new())
+    });
+    measure("analog_column_50_taps", 50_000, &[Dense, Sparse], || {
+        let mut graph = CompileGraph::default();
+        let io = add_analog_column(&mut graph, 50, 2);
+        circuit(io, graph, Vec::new())
+    });
+    // Wide: 100 independent analog stages driven by one source each.
+    measure("analog_wide_100x1", 50_000, &[Dense, Sparse], || {
+        let mut graph = CompileGraph::default();
+        let mut sources = Vec::new();
+        let mut sinks = Vec::new();
+        for _ in 0..100 {
+            let (src, snk) = add_analog_column(&mut graph, 1, 0);
+            sources.extend(src);
+            sinks.extend(snk);
+        }
+        circuit((sources, sinks), graph, Vec::new())
     });
 
-    measure("loop_ring_100_idle", false, || {
-        let n = 100usize;
-        let pattern: Vec<bool> = (0..n).map(|i| i < 50).collect();
+    for (levels, ticks) in [(5usize, 200_000u64), (20, 100_000), (100, 50_000)] {
+        measure(&format!("cone_chain_{levels}"), ticks, &all, || {
+            let mut graph = CompileGraph::default();
+            let io = add_cone(&mut graph, levels, "");
+            circuit(io, graph, Vec::new())
+        });
+    }
+    measure("cone_wide_50x20", 20_000, &[Dense, Sparse], || {
+        let mut graph = CompileGraph::default();
+        let mut sources = Vec::new();
+        let mut sinks = Vec::new();
+        for i in 0..50 {
+            let (src, snk) = add_cone(&mut graph, 20, &i.to_string());
+            sources.extend(src);
+            sinks.extend(snk);
+        }
+        circuit((sources, sinks), graph, Vec::new())
+    });
+
+    for (n, ticks) in [(16usize, 200_000u64), (100, 100_000), (1000, 50_000)] {
+        measure(&format!("loop_ring_{n}"), ticks, &all, || {
+            let mut graph = CompileGraph::default();
+            let mut ticks = Vec::new();
+            let io = add_ring(&mut graph, &mut ticks, n, 1, 0);
+            circuit(io, graph, ticks)
+        });
+    }
+    measure("loop_ring_100_taps8", 100_000, &[Dense, Stable], || {
         let mut graph = CompileGraph::default();
         let mut ticks = Vec::new();
-        let repeaters: Vec<NodeIdx> = pattern
-            .iter()
-            .enumerate()
-            .map(|(i, powered)| {
-                let mut r = repeater(*powered);
-                let pos = BlockPos::new(i as i32, 0, 0);
-                r.block.push((pos, 0));
-                let pending = *powered != pattern[(i + n - 1) % n];
-                r.state.pending_tick = pending;
-                if pending {
+        let io = add_ring(&mut graph, &mut ticks, 100, 8, 0);
+        circuit(io, graph, ticks)
+    });
+    // Alternating pattern: runs of length 1, worst case for lazy eval.
+    measure(
+        "loop_ring_100_alternating",
+        100_000,
+        &[Stable, Dense],
+        || {
+            let n = 100usize;
+            let mut graph = CompileGraph::default();
+            let mut ticks = Vec::new();
+            let pattern: Vec<bool> = (0..n).map(|i| i % 2 == 0).collect();
+            let repeaters: Vec<NodeIdx> = pattern
+                .iter()
+                .enumerate()
+                .map(|(i, powered)| {
+                    let mut r = repeater(*powered);
+                    let pos = BlockPos::new(i as i32, 0, 0);
+                    r.block.push((pos, 0));
+                    r.state.pending_tick = true;
                     ticks.push(TickEntry {
                         ticks_left: 1,
                         tick_priority: if *powered {
@@ -1050,26 +1330,41 @@ fn perf_measurements() {
                         },
                         pos,
                     });
-                }
-                graph.add_node(r)
-            })
-            .collect();
-        for i in 0..n {
-            graph.add_edge(
-                repeaters[i],
-                repeaters[(i + 1) % n],
-                CompileLink::default(0),
-            );
+                    graph.add_node(r)
+                })
+                .collect();
+            for i in 0..n {
+                graph.add_edge(
+                    repeaters[i],
+                    repeaters[(i + 1) % n],
+                    CompileLink::default(0),
+                );
+            }
+            let tap = graph.add_node(comparator(ComparatorMode::Compare, 15));
+            graph.add_edge(repeaters[0], tap, CompileLink::default(0));
+            let lever = graph.add_node(node(CompileNodeType::Lever, NodeState::simple(false)));
+            graph.add_edge(lever, repeaters[10], CompileLink::default(0));
+            circuit((vec![lever], vec![tap]), graph, ticks)
+        },
+    );
+
+    // Everything at once.
+    measure("mixed", 20_000, &all, || {
+        let mut graph = CompileGraph::default();
+        let mut ticks = Vec::new();
+        let mut sources = Vec::new();
+        let mut sinks = Vec::new();
+        let (src, snk) = add_analog_column(&mut graph, 50, 1);
+        sources.extend(src);
+        sinks.extend(snk);
+        for i in 0..10 {
+            let (src, snk) = add_cone(&mut graph, 20, &i.to_string());
+            sources.extend(src);
+            sinks.extend(snk);
         }
-        let tap = graph.add_node(comparator(ComparatorMode::Compare, 15));
-        graph.add_edge(repeaters[0], tap, CompileLink::default(0));
-        let lever = graph.add_node(node(CompileNodeType::Lever, NodeState::simple(false)));
-        graph.add_edge(lever, repeaters[10], CompileLink::default(0));
-        Circuit {
-            graph,
-            sources: vec![lever],
-            sinks: vec![tap],
-            ticks,
-        }
+        let (src, snk) = add_ring(&mut graph, &mut ticks, 200, 4, 10_000);
+        sources.extend(src);
+        sinks.extend(snk);
+        circuit((sources, sinks), graph, ticks)
     });
 }

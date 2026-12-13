@@ -93,36 +93,6 @@ fn node_delay(ty: &NodeType) -> Option<u8> {
     }
 }
 
-/// Evaluate one interior node from predecessor values.
-fn eval_node(graph: &CompileGraph, idx: NodeIdx, values: &FxHashMap<NodeIdx, u8>) -> Option<u8> {
-    let mut default_input = 0u8;
-    let mut side_input = 0u8;
-    for edge in graph.edges(idx, Direction::Incoming) {
-        let value = values.get(&edge.source())?.saturating_sub(edge.weight().ss);
-        match edge.weight().ty {
-            LinkType::Default => default_input = default_input.max(value),
-            LinkType::Side => side_input = side_input.max(value),
-        }
-    }
-    Some(match &graph[idx].ty {
-        NodeType::Comparator {
-            mode, far_input, ..
-        } => {
-            let input = match far_input {
-                Some(far) if default_input < 15 => *far,
-                _ => default_input,
-            };
-            comparator_output(*mode, input, side_input)
-        }
-        NodeType::Constant => graph[idx].state.output_strength,
-        NodeType::AnalogLut1 { table, .. } => table[default_input as usize],
-        NodeType::AnalogLut2 { table, .. } => {
-            table[default_input as usize * 16 + side_input as usize]
-        }
-        _ => return None,
-    })
-}
-
 pub fn try_abstract_cone(graph: &mut CompileGraph) -> bool {
     // Collect ports, then group outputs into components (outputs
     // whose backward-reachable interiors intersect) so unrelated
@@ -374,6 +344,114 @@ fn try_abstract_cone_ports(
     }
 
     // Enumerate the cone function over all input strengths.
+    // Precompute an evaluation plan (per-node kind and predecessor
+    // positions) once, then run all 16/256 combinations over a
+    // reusable value vector: building a hash map per combination
+    // dominated compile time for wide cones.
+    enum EvalKind {
+        Comparator {
+            mode: ComparatorMode,
+            far_input: Option<u8>,
+        },
+        Constant(u8),
+        Lut1([u8; 16]),
+        Lut2(Box<[u8; 256]>),
+    }
+    struct EvalStep {
+        kind: EvalKind,
+        // (value position, link weight, is side link)
+        edges: Vec<(usize, u8, bool)>,
+    }
+    let position: FxHashMap<NodeIdx, usize> = ordered
+        .iter()
+        .enumerate()
+        .map(|(pos, idx)| (*idx, pos))
+        .collect();
+    let input_pos = |idx: NodeIdx| -> Option<usize> {
+        if idx == inputs[0] {
+            Some(ordered.len())
+        } else if inputs.len() == 2 && idx == inputs[1] {
+            Some(ordered.len() + 1)
+        } else {
+            position.get(&idx).copied()
+        }
+    };
+    let mut steps: Vec<EvalStep> = Vec::with_capacity(ordered.len());
+    for &idx in &ordered {
+        let kind = match &graph[idx].ty {
+            NodeType::Comparator {
+                mode, far_input, ..
+            } => EvalKind::Comparator {
+                mode: *mode,
+                far_input: *far_input,
+            },
+            NodeType::Constant => EvalKind::Constant(graph[idx].state.output_strength),
+            NodeType::AnalogLut1 { table, .. } => EvalKind::Lut1(*table),
+            NodeType::AnalogLut2 { table, .. } => EvalKind::Lut2(table.clone()),
+            _ => return false,
+        };
+        let mut edges = Vec::new();
+        if !matches!(kind, EvalKind::Constant(_)) {
+            for edge in graph.edges(idx, Direction::Incoming) {
+                let Some(pos) = input_pos(edge.source()) else {
+                    return false;
+                };
+                edges.push((pos, edge.weight().ss, edge.weight().ty == LinkType::Side));
+            }
+        }
+        steps.push(EvalStep { kind, edges });
+    }
+    // Per-output delivered-strength sources (position, weight).
+    let mut plan_sources: Vec<Vec<(usize, u8)>> = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let mut sources = Vec::new();
+        for edge in graph.edges(plan.idx, Direction::Incoming) {
+            let source = edge.source();
+            if interior.contains(&source) || input_set.contains(&source) {
+                let Some(pos) = input_pos(source) else {
+                    return false;
+                };
+                sources.push((pos, edge.weight().ss));
+            }
+        }
+        plan_sources.push(sources);
+    }
+    let mut values = vec![0u8; ordered.len() + 2];
+    let mut evaluate = |values: &mut [u8], a: u8, b: u8| {
+        values[ordered.len()] = a;
+        values[ordered.len() + 1] = b;
+        for (pos, step) in steps.iter().enumerate() {
+            values[pos] = match &step.kind {
+                EvalKind::Constant(value) => *value,
+                kind => {
+                    let mut default_input = 0u8;
+                    let mut side_input = 0u8;
+                    for &(src, weight, side) in &step.edges {
+                        let value = values[src].saturating_sub(weight);
+                        if side {
+                            side_input = side_input.max(value);
+                        } else {
+                            default_input = default_input.max(value);
+                        }
+                    }
+                    match kind {
+                        EvalKind::Comparator { mode, far_input } => {
+                            let input = match far_input {
+                                Some(far) if default_input < 15 => *far,
+                                _ => default_input,
+                            };
+                            comparator_output(*mode, input, side_input)
+                        }
+                        EvalKind::Lut1(table) => table[default_input as usize],
+                        EvalKind::Lut2(table) => {
+                            table[default_input as usize * 16 + side_input as usize]
+                        }
+                        EvalKind::Constant(_) => unreachable!(),
+                    }
+                }
+            };
+        }
+    };
     let combos: Vec<(u8, u8)> = if inputs.len() == 1 {
         (0..16u8).map(|a| (a, 0)).collect()
     } else {
@@ -381,37 +459,15 @@ fn try_abstract_cone_ports(
             .flat_map(|a| (0..16u8).map(move |b| (a, b)))
             .collect()
     };
-    let evaluate = |graph: &CompileGraph, a: u8, b: u8| -> Option<FxHashMap<NodeIdx, u8>> {
-        let mut values: FxHashMap<NodeIdx, u8> = FxHashMap::default();
-        values.insert(inputs[0], a);
-        if inputs.len() == 2 {
-            values.insert(inputs[1], b);
-        }
-        for &idx in &ordered {
-            // Constants may not be in `ordered` before their users if
-            // they were levelized late; evaluate on demand.
-            if graph[idx].ty == NodeType::Constant {
-                values.insert(idx, graph[idx].state.output_strength);
-                continue;
-            }
-            let value = eval_node(graph, idx, &values)?;
-            values.insert(idx, value);
-        }
-        Some(values)
-    };
     // Evaluate each input combination once for all output plans.
     for &(a, b) in &combos {
-        let Some(values) = evaluate(graph, a, b) else {
-            return false;
-        };
-        for plan in &mut plans {
-            let mut delivered = 0u8;
-            for edge in graph.edges(plan.idx, Direction::Incoming) {
-                let source = edge.source();
-                if interior.contains(&source) || input_set.contains(&source) {
-                    delivered = delivered.max(values[&source].saturating_sub(edge.weight().ss));
-                }
-            }
+        evaluate(&mut values, a, b);
+        for (plan, sources) in plans.iter_mut().zip(&plan_sources) {
+            let delivered = sources
+                .iter()
+                .map(|&(pos, weight)| values[pos].saturating_sub(weight))
+                .max()
+                .unwrap_or(0);
             plan.table.push(delivered);
         }
     }
@@ -424,11 +480,9 @@ fn try_abstract_cone_ports(
     } else {
         0
     };
-    let Some(current_values) = evaluate(graph, current_a, current_b) else {
-        return false;
-    };
+    evaluate(&mut values, current_a, current_b);
     for &idx in &interior {
-        if graph[idx].state.output_strength != current_values[&idx] {
+        if graph[idx].state.output_strength != values[position[&idx]] {
             return false;
         }
     }
