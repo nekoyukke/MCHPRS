@@ -84,6 +84,10 @@ gen_config! {
     block_in_hitbox: bool = true,
     auto_redpiler: bool = false,
     redpiler_types_file: String = "redpiler_types.txt".to_string(),
+    redpiler_lut_max_entries: i64 = 256,
+    redpiler_lut_max_inputs: i64 = 6,
+    redpiler_auto_cone_min_nodes: i64 = 4,
+    redpiler_auto_cone_max_nodes: i64 = 1024,
     velocity: Option<VelocityConfig> = None,
     autosave_interval_seconds: i64 = 0
 }

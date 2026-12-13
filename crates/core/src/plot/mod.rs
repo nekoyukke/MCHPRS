@@ -720,6 +720,12 @@ impl Plot {
             debug!("ignoring bad redpiler types config: {e}");
         }
         options.signal_types = registry;
+        options.lut_limits = mchprs_redpiler::LutLimits::from_config_values(
+            crate::config::CONFIG.redpiler_lut_max_entries,
+            crate::config::CONFIG.redpiler_lut_max_inputs,
+            crate::config::CONFIG.redpiler_auto_cone_min_nodes,
+            crate::config::CONFIG.redpiler_auto_cone_max_nodes,
+        );
         debug!("Starting redpiler");
         self.scoreboard
             .set_redpiler_state(&self.players, RedpilerState::Compiling);

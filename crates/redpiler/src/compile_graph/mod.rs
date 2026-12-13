@@ -10,6 +10,65 @@ mod stable_graph;
 pub use stable_graph::{Direction, EdgeRef};
 pub type NodeIdx = NodeIndex<u32>;
 
+/// One input of a `TypedLut`: a partition of strengths 0..=15 into
+/// `groups` equivalence classes (`group_of[strength]`). Bool is
+/// `[0] | [1:15]`, 4NumSys is `[0:3] | [4:7] | [8:11] | [12:15]`,
+/// analog would be 16 singleton groups. Table size is the product
+/// of group counts, so the partition is what makes n-input LUTs
+/// feasible: 2^n for Bool, 4^n for 4NumSys, 16^n for analog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypedInput {
+    pub group_of: [u8; 16],
+    pub groups: u8,
+}
+
+impl TypedInput {
+    pub fn bool() -> TypedInput {
+        let mut group_of = [1u8; 16];
+        group_of[0] = 0;
+        TypedInput {
+            group_of,
+            groups: 2,
+        }
+    }
+
+    pub fn from_signal_type(signal_type: &crate::signal_type::SignalType) -> Option<TypedInput> {
+        if signal_type.has_empty() || signal_type.groups.len() > 16 {
+            return None;
+        }
+        let mut group_of = [0u8; 16];
+        for strength in 0..16u8 {
+            group_of[strength as usize] = signal_type.group_of(strength) as u8;
+        }
+        Some(TypedInput {
+            group_of,
+            groups: signal_type.groups.len() as u8,
+        })
+    }
+
+    pub fn is_bool(&self) -> bool {
+        *self == TypedInput::bool()
+    }
+
+    /// Largest strength in `group` (the enumeration representative).
+    /// Largest, not smallest: for Bool the nonzero group must be
+    /// represented by 15, the value a provably-binary source
+    /// actually delivers; for invariance-verified partitions any
+    /// representative gives the same output.
+    pub fn representative(&self, group: u8) -> u8 {
+        (0..16u8)
+            .rev()
+            .find(|strength| self.group_of[*strength as usize] == group)
+            .unwrap_or(0)
+    }
+
+    pub fn invariant_ok(&self) -> bool {
+        (2..=16).contains(&self.groups)
+            && self.group_of.iter().all(|group| *group < self.groups)
+            && (0..self.groups).all(|group| self.group_of.contains(&group))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodeType {
     Repeater {
@@ -81,6 +140,22 @@ pub enum NodeType {
         stages: Vec<Lut2Stage>,
         delay: u8,
         sampled: bool,
+    },
+    /// A multi-input typed lookup table (sampled semantics, like a
+    /// comparator cone): 3..=8 inputs arrive on links carrying a
+    /// slot index (`CompileLink::typed_input`), each input strength
+    /// is mapped through its partition (`TypedInput`), and the
+    /// mixed-radix group tuple indexes `table` (entry count is the
+    /// product of group counts, capped by `LutLimits`). The exact
+    /// output strength is delivered `delay` ticks after the input
+    /// change interval. Produced only when the cone function is
+    /// verified to depend only on the group tuple (full analog
+    /// enumeration for <=4 inputs, or provably-binary sources for
+    /// Bool inputs), so the table is exact, not an approximation.
+    TypedLut {
+        table: Box<[u8]>,
+        inputs: Box<[TypedInput]>,
+        delay: u8,
     },
     /// A read or write port of a loop memory: a ring of delay-1
     /// repeaters or comparators whose slot pattern rotates by one
@@ -354,7 +429,76 @@ impl NodeType {
                             && Self::lut2_steady_table(stages).as_deref() == Some(table.as_ref())
                     }
             }
+            NodeType::TypedLut {
+                table,
+                inputs,
+                delay,
+            } => {
+                (3..=8).contains(&inputs.len())
+                    && *delay >= 1
+                    && inputs.iter().all(|input| input.invariant_ok())
+                    && inputs
+                        .iter()
+                        .try_fold(1usize, |acc, input| acc.checked_mul(input.groups as usize))
+                        .is_some_and(|entries| entries == table.len() && entries <= 4096)
+                    && table.iter().all(|value| *value <= 15)
+            }
             _ => true,
+        }
+    }
+
+    /// Whether this node's output strength is always 0 or 15, so it
+    /// can feed a Bool `TypedLut` input exactly. `state_output` is the
+    /// node's current output (for constants).
+    pub fn is_binary_output(&self, state_output: u8) -> bool {
+        match self {
+            NodeType::Repeater { .. }
+            | NodeType::Torch
+            | NodeType::Lamp
+            | NodeType::Button
+            | NodeType::Lever
+            | NodeType::PressurePlate
+            | NodeType::Trapdoor
+            | NodeType::NoteBlock { .. } => true,
+            NodeType::Constant => state_output == 0 || state_output == 15,
+            NodeType::AnalogLut1 { table, stages, .. } => {
+                table.iter().all(|v| *v == 0 || *v == 15)
+                    && stages.iter().all(|stage| {
+                        (stage.base == 0 || stage.base == 15)
+                            && stage.contributions.iter().all(|v| *v == 0 || *v == 15)
+                    })
+            }
+            NodeType::AnalogLut2 { table, stages, .. } => {
+                table.iter().all(|v| *v == 0 || *v == 15)
+                    && stages.iter().all(|stage| match stage {
+                        Lut2Stage::Contributions {
+                            base,
+                            contributions_a,
+                            contributions_b,
+                        } => {
+                            (*base == 0 || *base == 15)
+                                && contributions_a
+                                    .iter()
+                                    .chain(contributions_b)
+                                    .all(|v| *v == 0 || *v == 15)
+                        }
+                        Lut2Stage::ThresholdBank(table) => {
+                            table.iter().all(|v| *v == 0 || *v == 15)
+                        }
+                        Lut2Stage::Lut1(stage) => {
+                            (stage.base == 0 || stage.base == 15)
+                                && stage.contributions.iter().all(|v| *v == 0 || *v == 15)
+                        }
+                    })
+            }
+            NodeType::TypedLut { table, .. } => table.iter().all(|v| *v == 0 || *v == 15),
+            NodeType::LoopMemory {
+                slots, transform, ..
+            } => {
+                slots.iter().all(|v| *v == 0 || *v == 15)
+                    && transform.iter().all(|v| *v == 0 || *v == 15)
+            }
+            NodeType::Comparator { .. } | NodeType::Wire => false,
         }
     }
 
@@ -530,17 +674,32 @@ pub enum LinkType {
 pub struct CompileLink {
     pub ty: LinkType,
     pub ss: u8,
+    /// Input slot index for `TypedLut` inputs; `None` for ordinary
+    /// links, whose `ss` is the link decay. Typed links have `ss`
+    /// 0: the cone enumeration already accounted for decay inside
+    /// the cone, and the input strength is read through its
+    /// partition.
+    pub slot: Option<u8>,
 }
 
 impl CompileLink {
     pub fn new(ty: LinkType, ss: u8) -> CompileLink {
-        CompileLink { ty, ss }
+        CompileLink { ty, ss, slot: None }
+    }
+
+    pub fn typed_input(slot: u8) -> CompileLink {
+        CompileLink {
+            ty: LinkType::Default,
+            ss: 0,
+            slot: Some(slot),
+        }
     }
 
     pub fn default(ss: u8) -> CompileLink {
         CompileLink {
             ty: LinkType::Default,
             ss,
+            slot: None,
         }
     }
 
@@ -548,6 +707,7 @@ impl CompileLink {
         CompileLink {
             ty: LinkType::Side,
             ss,
+            slot: None,
         }
     }
 }

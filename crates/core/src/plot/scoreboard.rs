@@ -158,6 +158,9 @@ impl Scoreboard {
         if options.optimize {
             flags.push(("o", "- optimize"));
         }
+        if options.relaxed {
+            flags.push(("r", "- relaxed"));
+        }
         if options.io_only {
             flags.push(("i", "- io only"));
         }

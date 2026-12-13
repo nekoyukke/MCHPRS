@@ -85,6 +85,18 @@ struct Circuit {
 /// Run one circuit unoptimized and optimized side by side.
 /// `build` must be deterministic in the seed.
 fn check_equivalence<F: Fn(&mut Rng) -> Circuit>(seed: u64, ticks: usize, build: F) {
+    check_equivalence_mode(seed, ticks, build, false)
+}
+
+/// `binary_sources`: drive sources only to 0/15 (for boolean-LUT
+/// circuits, whose inputs are proven binary; driving a lever to an
+/// intermediate strength would break the proof, not the LUT).
+fn check_equivalence_mode<F: Fn(&mut Rng) -> Circuit>(
+    seed: u64,
+    ticks: usize,
+    build: F,
+    binary_sources: bool,
+) {
     let plain = build(&mut Rng(seed));
     let mut opt = build(&mut Rng(seed));
 
@@ -179,6 +191,16 @@ fn check_equivalence<F: Fn(&mut Rng) -> Circuit>(seed: u64, ticks: usize, build:
             2 => {
                 let value = [0u8, 1, 14, 15][rng.below(4) as usize];
                 for which in 0..plain_sources.len() {
+                    let value = if binary_sources && value > 0 {
+                        15
+                    } else {
+                        value
+                    };
+                    let value = if binary_sources && value > 0 {
+                        15
+                    } else {
+                        value
+                    };
                     plain_backend.set_node(plain_sources[which], value > 0, value);
                     opt_backend.set_node(opt_sources[which], value > 0, value);
                 }
@@ -195,6 +217,16 @@ fn check_equivalence<F: Fn(&mut Rng) -> Circuit>(seed: u64, ticks: usize, build:
                         [0u8, 1, 14, 15][rng.below(4) as usize]
                     } else {
                         rng.ss()
+                    };
+                    let value = if binary_sources && value > 0 {
+                        15
+                    } else {
+                        value
+                    };
+                    let value = if binary_sources && value > 0 {
+                        15
+                    } else {
+                        value
                     };
                     plain_backend.set_node(plain_sources[which], value > 0, value);
                     opt_backend.set_node(opt_sources[which], value > 0, value);
@@ -958,6 +990,245 @@ fn gen_cpu(rng: &mut Rng) -> Circuit {
     )
 }
 
+/// Relaxed-mode settled-boundary equivalence: change one source,
+/// hold it for several ticks (a clock period longer than the
+/// abstraction delay), and sink outputs must match the exact plain
+/// circuit at the end of the hold. Within the settling window
+/// relaxed outputs can arrive a tick early/late or miss a short
+/// pulse entirely; that is what relaxed mode gives up (see the
+/// short-pulse divergence unit test). Changing several sources
+/// sequentially would also create intermediate input combinations
+/// within an interval, another excursion relaxed mode does not
+/// preserve; a real clock edge changes them simultaneously.
+fn check_relaxed_boundary<F: Fn(&mut Rng) -> Circuit>(seed: u64, ticks: usize, build: F) {
+    let plain = build(&mut Rng(seed));
+    let mut opt = build(&mut Rng(seed));
+    let world = TestWorld::new(1, 1, 1);
+    let options = CompilerOptions {
+        optimize: true,
+        relaxed: true,
+        ..Default::default()
+    };
+    let input = CompilerInput {
+        world: &world,
+        bounds: (BlockPos::new(0, 0, 0), BlockPos::new(0, 0, 0)),
+        ticks: &[],
+    };
+    let mut infos = AnalysisInfos::default();
+    AnalogLut.run_pass(&mut opt.graph, &options, &input, &mut infos);
+    ConeAbstract.run_pass(&mut opt.graph, &options, &input, &mut infos);
+    LoopMemory.run_pass(&mut opt.graph, &options, &input, &mut infos);
+
+    fn compile(circuit: Circuit, relaxed: bool) -> (DirectBackend, Vec<NodeId>, Vec<NodeId>) {
+        let order: Vec<NodeIdx> = circuit.graph.node_indices().collect();
+        let pos = |idx: NodeIdx| order.iter().position(|&i| i == idx).unwrap();
+        let sources: Vec<usize> = circuit.sources.iter().map(|&i| pos(i)).collect();
+        let sinks: Vec<usize> = circuit.sinks.iter().map(|&i| pos(i)).collect();
+        let mut backend = DirectBackend::default();
+        compile::compile(
+            &mut backend,
+            circuit.graph,
+            circuit.ticks,
+            &CompilerOptions {
+                relaxed,
+                ..Default::default()
+            },
+            Arc::new(TaskMonitor::default()),
+        );
+        let sources = sources.iter().map(|&i| backend.nodes.get(i)).collect();
+        let sinks = sinks.iter().map(|&i| backend.nodes.get(i)).collect();
+        (backend, sources, sinks)
+    }
+    let (mut plain_backend, plain_sources, plain_sinks) = compile(plain, false);
+    let (mut opt_backend, opt_sources, opt_sinks) = compile(opt, true);
+
+    let mut rng = Rng(seed ^ 0x5eed_5eed_5eed_5eed);
+    for tick in 0..ticks {
+        if rng.below(4) != 0 && !plain_sources.is_empty() {
+            let which = rng.below(plain_sources.len() as u64) as usize;
+            let value = if rng.below(3) == 0 {
+                [0u8, 1, 14, 15][rng.below(4) as usize]
+            } else {
+                rng.ss()
+            };
+            plain_backend.set_node(plain_sources[which], value > 0, value);
+            opt_backend.set_node(opt_sources[which], value > 0, value);
+        }
+        // Hold for a clock period longer than the abstraction
+        // delays in these circuits, then compare settled outputs.
+        for _ in 0..8 {
+            plain_backend.tick();
+            opt_backend.tick();
+        }
+        for (i, (p, o)) in plain_sinks.iter().zip(opt_sinks.iter()).enumerate() {
+            assert_eq!(
+                (
+                    plain_backend.nodes[*p].output_power,
+                    plain_backend.nodes[*p].powered
+                ),
+                (
+                    opt_backend.nodes[*o].output_power,
+                    opt_backend.nodes[*o].powered
+                ),
+                "relaxed seed {seed:#x} tick {tick} sink {i} diverged at tick boundary"
+            );
+        }
+    }
+}
+
+/// Unmarked levelized comparator cone: two analog sources (marked
+/// only as IO, no port signs) feed 4-8 levels of comparators, one
+/// output. Automatic cone detection should fold the interior.
+fn gen_auto_cone(rng: &mut Rng) -> Circuit {
+    let mut graph = CompileGraph::default();
+    let a_out = rng.ss();
+    let b_out = rng.ss();
+    let mut sources = Vec::new();
+    for output in [a_out, b_out] {
+        let mut source = comparator(ComparatorMode::Compare, output);
+        source.is_input = true;
+        sources.push(graph.add_node(source));
+    }
+    let constant = graph.add_node(node(CompileNodeType::Constant, NodeState::ss(15)));
+    // Level 1: two nodes, each seeing both sources (default/side
+    // swapped), so neither source is a fanout-1 candidate.
+    let eval = |mode: ComparatorMode, default: u8, side: u8| match mode {
+        ComparatorMode::Compare => {
+            if default >= side {
+                default
+            } else {
+                0
+            }
+        }
+        ComparatorMode::Subtract => default.saturating_sub(side),
+    };
+    let mut prev: Vec<(NodeIdx, u8)> = Vec::new();
+    for swap in [false, true] {
+        let mode = if rng.coin() {
+            ComparatorMode::Subtract
+        } else {
+            ComparatorMode::Compare
+        };
+        let (default, side) = if swap { (b_out, a_out) } else { (a_out, b_out) };
+        let output = eval(mode, default, side);
+        let idx = graph.add_node(comparator(mode, output));
+        let (d_src, s_src) = if swap {
+            (sources[1], sources[0])
+        } else {
+            (sources[0], sources[1])
+        };
+        graph.add_edge(d_src, idx, CompileLink::default(0));
+        graph.add_edge(s_src, idx, CompileLink::side(0));
+        prev.push((idx, output));
+    }
+    let levels = 3 + rng.below(5) as usize;
+    for level in 0..levels {
+        let width = if level + 1 == levels {
+            1
+        } else {
+            1 + rng.below(2) as usize
+        };
+        let mut next = Vec::new();
+        for _ in 0..width {
+            let mode = if rng.coin() {
+                ComparatorMode::Subtract
+            } else {
+                ComparatorMode::Compare
+            };
+            let (d_idx, d_out) = prev[rng.below(prev.len() as u64) as usize];
+            let use_constant = rng.below(4) == 0;
+            let (s_idx, s_out) = if use_constant {
+                (constant, 15)
+            } else {
+                prev[rng.below(prev.len() as u64) as usize]
+            };
+            let output = eval(mode, d_out, s_out);
+            let idx = graph.add_node(comparator(mode, output));
+            graph.add_edge(d_idx, idx, CompileLink::default(0));
+            graph.add_edge(s_idx, idx, CompileLink::side(0));
+            next.push((idx, output));
+        }
+        // A prev node nobody consumed would be an external tap;
+        // automatic detection must then reject (also fine for
+        // equivalence), but keep most circuits foldable by feeding
+        // leftovers into the first next node as extra default input
+        // only when that keeps levels consistent (it does: same
+        // level). Extra default inputs change the function, so
+        // recompute outputs is messy; instead accept rejection.
+        prev = next;
+    }
+    let (last, last_out) = prev[0];
+    // Lamp sink: automatic cones only fold into immediate
+    // observers (see cone.rs); exact table strength is covered by
+    // the marked-cone fuzz and unit tests.
+    let mut sink = node(CompileNodeType::Lamp, NodeState::simple(last_out > 0));
+    sink.is_output = true;
+    let sink = graph.add_node(sink);
+    graph.add_edge(last, sink, CompileLink::default(0));
+    Circuit {
+        graph,
+        sources,
+        sinks: vec![sink],
+        ticks: Vec::new(),
+    }
+}
+
+/// Boolean cone: 3-6 lever inputs, identity level, pairwise max
+/// merge levels, one lamp output. Automatic detection should fold
+/// it into a TypedLut; sources must be driven binary.
+fn gen_bool_cone(rng: &mut Rng) -> Circuit {
+    let mut graph = CompileGraph::default();
+    let n = 3 + rng.below(4) as usize;
+    let mut sources = Vec::new();
+    let mut prev: Vec<(NodeIdx, u8)> = Vec::new();
+    for _ in 0..n {
+        let on = rng.coin();
+        let mut lever = node(CompileNodeType::Lever, NodeState::simple(on));
+        lever.is_input = true;
+        let lever = graph.add_node(lever);
+        sources.push(lever);
+        let output = if on { 15 } else { 0 };
+        let identity = graph.add_node(comparator(ComparatorMode::Compare, output));
+        graph.add_edge(lever, identity, CompileLink::default(0));
+        prev.push((identity, output));
+    }
+    while prev.len() > 1 {
+        let mut next = Vec::new();
+        for pair in prev.chunks(2) {
+            if pair.len() == 1 {
+                // Delay the odd one out with an identity stage so
+                // levels stay consistent.
+                let (idx, output) = pair[0];
+                let identity = graph.add_node(comparator(ComparatorMode::Compare, output));
+                graph.add_edge(idx, identity, CompileLink::default(0));
+                next.push((identity, output));
+            } else {
+                let output = pair[0].1.max(pair[1].1);
+                let merge = graph.add_node(comparator(ComparatorMode::Compare, output));
+                graph.add_edge(pair[0].0, merge, CompileLink::default(0));
+                graph.add_edge(pair[1].0, merge, CompileLink::default(0));
+                next.push((merge, output));
+            }
+        }
+        prev = next;
+    }
+    // One more identity level so the interior clears the size
+    // threshold even for 3 inputs.
+    let (last, last_out) = prev[0];
+    let identity = graph.add_node(comparator(ComparatorMode::Compare, last_out));
+    graph.add_edge(last, identity, CompileLink::default(0));
+    let mut sink = node(CompileNodeType::Lamp, NodeState::simple(last_out > 0));
+    sink.is_output = true;
+    let sink = graph.add_node(sink);
+    graph.add_edge(identity, sink, CompileLink::default(0));
+    Circuit {
+        graph,
+        sources,
+        sinks: vec![sink],
+        ticks: Vec::new(),
+    }
+}
+
 #[test]
 fn fuzz_cpu_circuits_equivalence() {
     for seed in 0..2_000u64 {
@@ -1014,6 +1285,33 @@ fn fuzz_mixed_circuits_equivalence() {
     }
 }
 
+#[test]
+fn fuzz_auto_cones_equivalence() {
+    for seed in 0..5_000u64 {
+        check_equivalence(0x199_0000 + seed, 60, gen_auto_cone);
+    }
+}
+
+#[test]
+fn fuzz_bool_cones_equivalence() {
+    for seed in 0..3_000u64 {
+        check_equivalence_mode(0x1aa_0000 + seed, 60, gen_bool_cone, true);
+    }
+}
+
+#[test]
+fn fuzz_relaxed_boundary_equivalence() {
+    for seed in 0..2_000u64 {
+        check_relaxed_boundary(0x1bb_0000 + seed, 80, gen_mixed);
+    }
+    for seed in 0..2_000u64 {
+        check_relaxed_boundary(0x1cc_0000 + seed, 60, gen_layers);
+    }
+    // CPU circuits are excluded: register-ring taps rotate every
+    // tick and never settle, so settled-boundary equivalence does
+    // not apply to them (bench final sinks indeed differ).
+}
+
 /// Performance comparison (ignored; run in release:
 /// `cargo test --release -p mchprs_redpiler perf_measurements -- --ignored --nocapture`).
 ///
@@ -1048,6 +1346,7 @@ fn perf_measurements() {
         Plain,
         UpstreamOpt,
         Abstract,
+        AbstractRelaxed,
     }
     impl Config {
         fn name(self) -> &'static str {
@@ -1055,6 +1354,7 @@ fn perf_measurements() {
                 Config::Plain => "plain",
                 Config::UpstreamOpt => "upstream-opt",
                 Config::Abstract => "abstract",
+                Config::AbstractRelaxed => "abstract-relaxed",
             }
         }
     }
@@ -1086,8 +1386,8 @@ fn perf_measurements() {
                 // and would measure an idle circuit.
                 Activity::Dense => Some([15, 0, 9, 9, 0, 15, 3][((tick as usize) + index * 3) % 7]),
                 Activity::Sparse => {
-                    if tick % 100 == 0 {
-                        Some(if (tick / 100 + index as u64) % 2 == 0 {
+                    if tick.is_multiple_of(100) {
+                        Some(if (tick / 100 + index as u64).is_multiple_of(2) {
                             15
                         } else {
                             0
@@ -1138,7 +1438,7 @@ fn perf_measurements() {
             let graph = &mut circuit.graph;
             DedupLinks.run_pass(graph, &options, &input, &mut infos);
             ConstantFold.run_pass(graph, &options, &input, &mut infos);
-            if config == Config::Abstract {
+            if matches!(config, Config::Abstract | Config::AbstractRelaxed) {
                 AnalogLut.run_pass(graph, &options, &input, &mut infos);
                 ConeAbstract.run_pass(graph, &options, &input, &mut infos);
                 LoopMemory.run_pass(graph, &options, &input, &mut infos);
@@ -1161,7 +1461,10 @@ fn perf_measurements() {
             &mut backend,
             circuit.graph,
             circuit.ticks,
-            &CompilerOptions::default(),
+            &CompilerOptions {
+                relaxed: config == Config::AbstractRelaxed,
+                ..Default::default()
+            },
             Arc::new(TaskMonitor::default()),
         );
         let sources = sources.iter().map(|&i| backend.nodes.get(i)).collect();
@@ -1186,11 +1489,11 @@ fn perf_measurements() {
         let mut current: Vec<Option<u8>> = vec![None; built.sources.len()];
         for tick in 0..ticks {
             for (index, &source) in built.sources.iter().enumerate() {
-                if let Some(value) = activity.value(tick, index) {
-                    if current[index] != Some(value) {
-                        built.backend.set_node(source, value > 0, value);
-                        current[index] = Some(value);
-                    }
+                if let Some(value) = activity.value(tick, index)
+                    && current[index] != Some(value)
+                {
+                    built.backend.set_node(source, value > 0, value);
+                    current[index] = Some(value);
                 }
             }
             built.backend.tick();
@@ -1209,9 +1512,20 @@ fn perf_measurements() {
         activities: &[Activity],
         build_circuit: impl Fn() -> Circuit,
     ) {
+        // PERF_FILTER=<substring> runs only matching circuits.
+        if let Ok(filter) = std::env::var("PERF_FILTER")
+            && !name.contains(&filter)
+        {
+            return;
+        }
         for &activity in activities {
             let mut expected_sinks: Option<Vec<u8>> = None;
-            for config in [Config::Plain, Config::UpstreamOpt, Config::Abstract] {
+            for config in [
+                Config::Plain,
+                Config::UpstreamOpt,
+                Config::Abstract,
+                Config::AbstractRelaxed,
+            ] {
                 // Warmup (also absorbs first-touch allocation).
                 let mut warm = build(build_circuit(), config);
                 run_ticks(&mut warm, activity, ticks / 10);
@@ -1236,13 +1550,27 @@ fn perf_measurements() {
                     .collect();
                 match &expected_sinks {
                     None => expected_sinks = Some(sink_outputs),
-                    Some(expected) => assert_eq!(
-                        *expected,
-                        sink_outputs,
-                        "{name} {} {} sink outputs diverged",
-                        activity.name(),
-                        config.name()
-                    ),
+                    Some(expected) => {
+                        if config == Config::AbstractRelaxed {
+                            // Relaxed mode only promises tick-boundary
+                            // equivalence for stable inputs; report
+                            // divergence instead of asserting.
+                            if *expected != sink_outputs {
+                                eprintln!(
+                                    "perf {name} {} relaxed final sinks differ from exact",
+                                    activity.name()
+                                );
+                            }
+                        } else {
+                            assert_eq!(
+                                *expected,
+                                sink_outputs,
+                                "{name} {} {} sink outputs diverged",
+                                activity.name(),
+                                config.name()
+                            );
+                        }
+                    }
                 }
                 let tick_med = median(tick_times);
                 eprintln!(

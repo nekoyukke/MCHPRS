@@ -142,7 +142,43 @@ impl<W: World> Pass<W> for SSSetAnalysis {
                 let (default_input, side_input) = collect_inputs(graph, &sets, node_idx);
                 let node = &graph[node_idx];
                 let old = sets[node_idx.index()].unwrap();
-                let new = old.union(evaluate(&node.ty, &node.state, default_input, side_input));
+                let evaluated = if let NodeType::TypedLut { table, inputs, .. } = &node.ty {
+                    // Per-slot possible groups, enumerated over table
+                    // entries (correlations between inputs are not
+                    // tracked, as elsewhere in this analysis).
+                    let mut possible_groups = [[false; 16]; 8];
+                    for edge in graph.edges(node_idx, Direction::Incoming) {
+                        if let Some(slot) = edge.weight().slot {
+                            let slot = slot.min(7) as usize;
+                            if slot < inputs.len() {
+                                let set = sets[edge.source().index()].unwrap();
+                                for strength in 0..16u8 {
+                                    if set.contains(strength) {
+                                        possible_groups[slot]
+                                            [inputs[slot].group_of[strength as usize] as usize] =
+                                            true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut bits = 0u16;
+                    for (index, value) in table.iter().enumerate() {
+                        let mut rest = index;
+                        let possible = inputs.iter().enumerate().all(|(i, input)| {
+                            let group = rest % input.groups.max(1) as usize;
+                            rest /= input.groups.max(1) as usize;
+                            possible_groups[i][group]
+                        });
+                        if possible {
+                            bits |= 1 << (*value).min(15);
+                        }
+                    }
+                    SSSet(bits)
+                } else {
+                    evaluate(&node.ty, &node.state, default_input, side_input)
+                };
+                let new = old.union(evaluated);
                 if new == old {
                     continue;
                 }
@@ -180,6 +216,9 @@ fn collect_inputs(
     let mut side_input = SSSet::ZERO;
     for edge in graph.edges(node_idx, Direction::Incoming) {
         let link = edge.weight();
+        if link.slot.is_some() {
+            continue;
+        }
         let source = sets[edge.source().index()].unwrap().decay(link.ss);
         match link.ty {
             LinkType::Default => default_input = default_input.combine(source),
@@ -268,6 +307,14 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
                     }
                     crate::compile_graph::Lut2Stage::ThresholdBank(_) => {}
                 }
+            }
+            SSSet(bits)
+        }
+        NodeType::TypedLut { table, .. } => {
+            // Fallback only; the pass handles TypedLut per-slot above.
+            let mut bits = 0u16;
+            for value in table.iter() {
+                bits |= 1 << (*value).min(15);
             }
             SSSet(bits)
         }

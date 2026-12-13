@@ -43,14 +43,30 @@ impl Queues {
     }
 }
 
-#[derive(Default)]
 struct TickScheduler {
     queues_deque: [Queues; Self::NUM_QUEUES],
     pos: usize,
+    pending: usize,
+}
+
+impl Default for TickScheduler {
+    fn default() -> Self {
+        Self {
+            queues_deque: std::array::from_fn(|_| Queues::default()),
+            pos: 0,
+            pending: 0,
+        }
+    }
 }
 
 impl TickScheduler {
     const NUM_PRIORITIES: usize = 4;
+    /// Every schedule delay is at most 15 (loop wakeups cap at 15
+    /// even in relaxed mode: waking at the exact run boundary up
+    /// to 255 ticks out measured slower, because the boundary scan
+    /// and held-write wake scheduling cost more than the periodic
+    /// recheck they replace). Keep delays below this so ticks
+    /// never alias.
     const NUM_QUEUES: usize = 16;
 
     fn reset<W: World>(&mut self, world: &mut W, blocks: &[impl AsRef<[(BlockPos, Block)]>]) {
@@ -78,15 +94,20 @@ impl TickScheduler {
                 queue.clear();
             }
         }
+        self.pending = 0;
     }
 
     fn schedule_tick(&mut self, node: NodeId, delay: usize, priority: TickPriority) {
+        debug_assert!(delay < Self::NUM_QUEUES);
+        self.pending += 1;
         self.queues_deque[(self.pos + delay) % Self::NUM_QUEUES].0[priority as usize].push(node);
     }
 
     fn queues_this_tick(&mut self) -> Queues {
         self.pos = (self.pos + 1) % Self::NUM_QUEUES;
-        mem::take(&mut self.queues_deque[self.pos])
+        let queues = mem::take(&mut self.queues_deque[self.pos]);
+        self.pending -= queues.0.iter().map(Vec::len).sum::<usize>();
+        queues
     }
 
     fn end_tick(&mut self, queues: Queues) {
@@ -103,14 +124,7 @@ impl TickScheduler {
     }
 
     fn has_pending_ticks(&self) -> bool {
-        for queues in &self.queues_deque {
-            for queue in &queues.0 {
-                if !queue.is_empty() {
-                    return true;
-                }
-            }
-        }
-        false
+        self.pending > 0
     }
 }
 
@@ -131,6 +145,8 @@ pub struct DirectBackend {
     noteblock_info: Vec<NoteBlockInfo>,
     /// Per-node state for LUT nodes.
     lut_states: LutStates,
+    /// Relaxed tick-boundary semantics (see `CompilerOptions`).
+    relaxed: bool,
     /// Tick generation, incremented at the start of every `tick`. Used by
     /// `LutState` to tell thresholds due later in the current tick from
     /// thresholds due at the next tick.
@@ -151,6 +167,31 @@ impl DirectBackend {
         node.output_power = new_power;
 
         for forward_link in self.forward_links.get(&node.fwd_link_range) {
+            if matches!(
+                self.nodes[forward_link.node()].ty,
+                NodeType::TypedLut { .. }
+            ) {
+                // Typed links encode the input slot in the ss
+                // field; the state ignores changes within a group.
+                if old_power == new_power {
+                    continue;
+                }
+                update::update_node(
+                    &mut self.scheduler,
+                    &mut self.noteblock_info,
+                    &mut self.lut_states.lut1,
+                    &mut self.lut_states.lut2,
+                    &mut self.lut_states.typed_lut,
+                    &mut self.lut_states.loops,
+                    &mut self.lut_states.loop_groups,
+                    &self.lut_states.loop_readers,
+                    self.tick_gen,
+                    &mut self.nodes,
+                    forward_link.node(),
+                    Some((forward_link.ss(), new_power)),
+                );
+                continue;
+            }
             let side = forward_link.side();
             let distance = forward_link.ss();
             let update = forward_link.node();
@@ -180,12 +221,14 @@ impl DirectBackend {
                 &mut self.noteblock_info,
                 &mut self.lut_states.lut1,
                 &mut self.lut_states.lut2,
+                &mut self.lut_states.typed_lut,
                 &mut self.lut_states.loops,
                 &mut self.lut_states.loop_groups,
                 &self.lut_states.loop_readers,
                 self.tick_gen,
                 &mut self.nodes,
                 update,
+                None,
             );
         }
     }
@@ -407,6 +450,7 @@ impl fmt::Display for DirectBackend {
                 NodeType::AnalogLut1 { lut_id } => format!("AnalogLut1({})", lut_id),
                 NodeType::AnalogLut2 { lut_id } => format!("AnalogLut2({})", lut_id),
                 NodeType::LoopMemory { loop_id } => format!("LoopMemory({})", loop_id),
+                NodeType::TypedLut { lut_id } => format!("TypedLut({})", lut_id),
             };
             let pos = if !self.blocks[id].is_empty() {
                 let mut string = String::new();
@@ -460,6 +504,13 @@ mod tests {
     /// repeater layer with the given (input weight, output weight)
     /// contributions. Returns (backend, source, lut, lamp).
     fn lut_backend(contributions: &[(u8, u8)]) -> (DirectBackend, NodeId, NodeId, NodeId) {
+        lut_backend_relaxed(contributions, false)
+    }
+
+    fn lut_backend_relaxed(
+        contributions: &[(u8, u8)],
+        relaxed: bool,
+    ) -> (DirectBackend, NodeId, NodeId, NodeId) {
         let mut per_threshold = [0u8; 15];
         for (a, b) in contributions {
             let contribution = &mut per_threshold[*a as usize];
@@ -501,7 +552,10 @@ mod tests {
             &mut backend,
             graph,
             Vec::new(),
-            &CompilerOptions::default(),
+            &CompilerOptions {
+                relaxed,
+                ..Default::default()
+            },
             Arc::new(TaskMonitor::default()),
         );
         let ids = (
@@ -546,6 +600,48 @@ mod tests {
         assert_eq!(backend.nodes[lut_id].output_power, 9);
         backend.tick();
         assert_eq!(backend.nodes[lut_id].output_power, 0);
+    }
+
+    #[test]
+    fn relaxed_lut_matches_exact_at_tick_boundaries_for_stable_inputs() {
+        // Clock-driven: one input change per interval, held through
+        // the tick. Relaxed (sampled) and exact (virtual repeater)
+        // outputs must agree after every tick.
+        let (mut exact, exact_source, exact_lut, _) =
+            lut_backend_relaxed(&identity_contributions(), false);
+        let (mut relaxed, relaxed_source, relaxed_lut, _) =
+            lut_backend_relaxed(&identity_contributions(), true);
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..1_000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let value = ((seed >> 16) % 16) as u8;
+            exact.set_node(exact_source, value > 0, value);
+            relaxed.set_node(relaxed_source, value > 0, value);
+            exact.tick();
+            relaxed.tick();
+            assert_eq!(
+                exact.nodes[exact_lut].output_power,
+                relaxed.nodes[relaxed_lut].output_power
+            );
+        }
+    }
+
+    #[test]
+    fn relaxed_lut_does_not_extend_short_pulses() {
+        // The documented divergence: a pulse that vanishes before
+        // the sampling tick is extended by exact semantics and
+        // missed by relaxed semantics.
+        let (mut exact, exact_source, exact_lut, _) =
+            lut_backend_relaxed(&identity_contributions(), false);
+        let (mut relaxed, relaxed_source, relaxed_lut, _) =
+            lut_backend_relaxed(&identity_contributions(), true);
+        for (backend, source) in [(&mut exact, exact_source), (&mut relaxed, relaxed_source)] {
+            backend.set_node(source, true, 9);
+            backend.set_node(source, false, 0);
+            backend.tick();
+        }
+        assert_eq!(exact.nodes[exact_lut].output_power, 9);
+        assert_eq!(relaxed.nodes[relaxed_lut].output_power, 0);
     }
 
     #[test]
@@ -649,7 +745,7 @@ mod tests {
             contributions,
             decay: 0,
         };
-        let mut state = LutState::new(table, &[stage], 1, false, 0);
+        let mut state = LutState::new(table, &[stage], 1, false, false, 0, table[0]);
 
         // Between ticks (generation 0), a rise to 5 schedules generation 1.
         assert!(!state.update(5, 0).is_empty());
@@ -962,7 +1058,7 @@ mod tests {
             contributions_a: contributions,
             contributions_b: contributions,
         };
-        let mut state = Lut2State::new(&table, &[stage], 1, false, 15, 0);
+        let mut state = Lut2State::new(&table, &[stage], 1, false, false, 15, 0, table[15 * 16]);
         assert_eq!(state.output(), 15);
         let schedules = state.update(0, 15, 0);
         assert!(schedules.contains(&(1, TickPriority::Higher)));

@@ -22,6 +22,7 @@ struct FinalGraphStats {
     nodes_bytes: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_node(
     graph: &CompileGraph,
     node_idx: NodeIdx,
@@ -31,6 +32,7 @@ fn compile_node(
     lut_states: &mut LutStates,
     forward_links: &mut ForwardLinks,
     stats: &mut FinalGraphStats,
+    relaxed: bool,
 ) -> Node {
     let node = &graph[node_idx];
 
@@ -43,8 +45,16 @@ fn compile_node(
     let mut default_input_power = 0u8;
     let mut side_input_power = 0u8;
     let mut side_inputs = NodeInput { ss_counts: [0; 16] };
+    let mut typed_strengths = [0u8; 8];
     for edge in graph.edges(node_idx, Direction::Incoming) {
         let weight = edge.weight();
+        if let Some(slot) = weight.slot {
+            // TypedLut input: the source strength, read through
+            // the input partition by the runtime state.
+            typed_strengths[slot.min(7) as usize] =
+                graph[edge.source()].state.output_strength.min(15);
+            continue;
+        }
         let distance = weight.ss;
         let source = edge.source();
         let ss = graph[source]
@@ -102,6 +112,7 @@ fn compile_node(
             CNodeType::AnalogLut1 { .. } => 11,
             CNodeType::AnalogLut2 { .. } => 12,
             CNodeType::LoopMemory { .. } => 13,
+            CNodeType::TypedLut { .. } => 14,
         }
     }
     let fwd_link_range = if node.ty != CNodeType::Constant {
@@ -112,7 +123,7 @@ fn compile_node(
                     target_rank(&graph[edge.target()].ty),
                     nodes_map[&edge.target()],
                     edge.weight().ty == LinkType::Side,
-                    edge.weight().ss,
+                    edge.weight().slot.unwrap_or(edge.weight().ss),
                 )
             })
             .map(|edge| unsafe {
@@ -123,7 +134,10 @@ fn compile_node(
                 let target_id = NodeId::from_index(idx);
 
                 let weight = edge.weight();
-                ForwardLink::new(target_id, weight.ty == LinkType::Side, weight.ss)
+                match weight.slot {
+                    Some(slot) => ForwardLink::new_typed(target_id, slot),
+                    None => ForwardLink::new(target_id, weight.ty == LinkType::Side, weight.ss),
+                }
             });
         forward_links.extend(new_links)
     } else {
@@ -181,7 +195,9 @@ fn compile_node(
                 stages,
                 *delay,
                 *sampled,
+                relaxed,
                 default_input_power,
+                node.state.output_strength.min(15),
             ));
             NodeType::AnalogLut1 {
                 lut_id: lut_id as u32,
@@ -199,10 +215,29 @@ fn compile_node(
                 stages,
                 *delay,
                 *sampled,
+                relaxed,
                 default_input_power,
                 side_input_power,
+                node.state.output_strength.min(15),
             ));
             NodeType::AnalogLut2 {
+                lut_id: lut_id as u32,
+            }
+        }
+        CNodeType::TypedLut {
+            table,
+            inputs,
+            delay,
+        } => {
+            let lut_id = lut_states.typed_lut.len();
+            lut_states.typed_lut.push(super::node::TypedLutState::new(
+                table.clone(),
+                inputs.clone(),
+                *delay,
+                &typed_strengths,
+                node.state.output_strength.min(15),
+            ));
+            NodeType::TypedLut {
                 lut_id: lut_id as u32,
             }
         }
@@ -285,6 +320,7 @@ pub fn compile(
     options: &CompilerOptions,
     _monitor: Arc<TaskMonitor>,
 ) {
+    backend.relaxed = options.relaxed;
     // Create a mapping from compile to backend node indices
     let mut nodes_map = FxHashMap::with_capacity_and_hasher(graph.node_count(), Default::default());
     for node in graph.node_indices() {
@@ -306,6 +342,7 @@ pub fn compile(
                 &mut backend.lut_states,
                 &mut backend.forward_links,
                 &mut stats,
+                options.relaxed,
             )
         })
         .collect();
@@ -337,19 +374,45 @@ pub fn compile(
     for index in 0..backend.nodes.inner().len() {
         let node_id = backend.nodes.get(index);
         let node = &backend.nodes[node_id];
+        let (default_input, side_input) = super::get_all_input(node);
         let internal = match node.ty {
             NodeType::AnalogLut1 { lut_id } => {
-                Some(backend.lut_states.lut1[lut_id as usize].output())
+                let state = &backend.lut_states.lut1[lut_id as usize];
+                Some(if state.is_sampled() {
+                    state.function_output(default_input)
+                } else {
+                    state.output()
+                })
             }
             NodeType::AnalogLut2 { lut_id } => {
-                Some(backend.lut_states.lut2[lut_id as usize].output())
+                let state = &backend.lut_states.lut2[lut_id as usize];
+                Some(if state.is_sampled() {
+                    state.function_output(default_input, side_input)
+                } else {
+                    state.output()
+                })
+            }
+            NodeType::TypedLut { lut_id } => {
+                Some(backend.lut_states.typed_lut[lut_id as usize].function_output())
             }
             _ => None,
         };
         if let Some(internal) = internal
             && internal != node.output_power
         {
-            let priority = if internal < node.output_power {
+            let sampled = match node.ty {
+                NodeType::AnalogLut1 { lut_id } => {
+                    backend.lut_states.lut1[lut_id as usize].is_sampled()
+                }
+                NodeType::AnalogLut2 { lut_id } => {
+                    backend.lut_states.lut2[lut_id as usize].is_sampled()
+                }
+                NodeType::TypedLut { .. } => true,
+                _ => false,
+            };
+            let priority = if sampled {
+                mchprs_world::TickPriority::Normal
+            } else if internal < node.output_power {
                 mchprs_world::TickPriority::Higher
             } else {
                 mchprs_world::TickPriority::High
@@ -384,7 +447,7 @@ pub fn compile(
         let wakeup = if !loop_state.is_write() && declared != actual {
             Some((1, loop_state.wake_priority(actual, declared)))
         } else {
-            loop_state.next_wakeup(group, 0)
+            loop_state.next_wakeup(group, 0, 15)
         };
         if let Some((delay, priority)) = wakeup
             && backend.lut_states.loops[loop_id].claim_wakeup(delay as u32)

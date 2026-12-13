@@ -100,6 +100,17 @@ impl DirectBackend {
                     self.set_node(node_id, new_strength > 0, new_strength);
                 }
             }
+            NodeType::TypedLut { lut_id } => {
+                let (new_strength, schedules) =
+                    self.lut_states.typed_lut[lut_id as usize].tick(self.tick_gen);
+                for (delay, priority) in schedules {
+                    let node = &mut self.nodes[node_id];
+                    schedule_tick(&mut self.scheduler, node_id, node, delay, priority);
+                }
+                if new_strength != self.nodes[node_id].output_power {
+                    self.set_node(node_id, new_strength > 0, new_strength);
+                }
+            }
             NodeType::LoopMemory { loop_id } => {
                 let loop_state = &self.lut_states.loops[loop_id as usize];
                 if loop_state.is_write() {
@@ -142,6 +153,7 @@ impl DirectBackend {
                                 &self.lut_states.loop_groups[group_index],
                                 write_offset,
                                 self.tick_gen,
+                                15,
                             ) else {
                                 continue;
                             };
@@ -173,7 +185,7 @@ impl DirectBackend {
                 let loop_state = &self.lut_states.loops[loop_id as usize];
                 let group = &self.lut_states.loop_groups[loop_state.group];
                 let new_strength = group.output_at(loop_state.offset, self.tick_gen);
-                if let Some((delay, priority)) = loop_state.next_wakeup(group, self.tick_gen)
+                if let Some((delay, priority)) = loop_state.next_wakeup(group, self.tick_gen, 15)
                     && self.lut_states.loops[loop_id as usize]
                         .claim_wakeup(self.tick_gen.wrapping_add(delay as u32))
                 {

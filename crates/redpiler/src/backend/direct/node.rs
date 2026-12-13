@@ -96,6 +96,19 @@ impl ForwardLink {
     pub fn ss(self) -> u8 {
         (self.data & 0b1111) as u8
     }
+
+    /// A typed-LUT input link: the ss field carries the input slot
+    /// instead of a decay distance (typed links have no decay; the
+    /// cone enumeration accounted for it). Only meaningful when
+    /// the target node is a `TypedLut`, which the update path
+    /// checks before interpreting the link.
+    pub fn new_typed(id: NodeId, slot: u8) -> Self {
+        assert!(id.index() < (1 << 27));
+        assert!(slot < 8);
+        Self {
+            data: (id.index() as u32) << 5 | (1 << 4) | slot as u32,
+        }
+    }
 }
 
 impl std::fmt::Debug for ForwardLink {
@@ -178,6 +191,10 @@ pub enum NodeType {
     LoopMemory {
         loop_id: u32,
     },
+    /// Index into the backend's typed LUT state storage.
+    TypedLut {
+        lut_id: u32,
+    },
 }
 
 /// Per-node LUT runtime states, kept out of `Node` so it stays small.
@@ -185,6 +202,7 @@ pub enum NodeType {
 pub struct LutStates {
     pub lut1: Vec<LutState>,
     pub lut2: Vec<Lut2State>,
+    pub typed_lut: Vec<TypedLutState>,
     pub loops: Vec<LoopState>,
     pub loop_groups: Vec<LoopGroupState>,
     pub loop_group_ids: Vec<u32>,
@@ -315,7 +333,12 @@ impl EntryBook {
 /// input, so a second entry would sample the same value.
 #[derive(Debug, Clone, Default)]
 struct DedupBook {
-    scheduled: std::collections::BTreeSet<(u32, u8)>,
+    /// Latest scheduled (generation, priority). Sampled ticks are
+    /// only ever scheduled for the next generation, so generations
+    /// are monotonic and remembering the latest is enough to dedup;
+    /// a set here allocated a tree node per schedule and made
+    /// sampled LUTs slower than the virtual repeaters they replace.
+    scheduled: Option<(u32, u8)>,
 }
 
 impl DedupBook {
@@ -326,13 +349,16 @@ impl DedupBook {
         due_gen: u32,
         priority: TickPriority,
     ) {
-        if self.scheduled.insert((due_gen, priority as u8)) {
+        if self.scheduled != Some((due_gen, priority as u8)) {
+            self.scheduled = Some((due_gen, priority as u8));
             schedules.push((due_gen.wrapping_sub(tick_gen) as usize, priority));
         }
     }
 
     fn fired(&mut self, tick_gen: u32, priority: TickPriority) {
-        self.scheduled.remove(&(tick_gen, priority as u8));
+        if self.scheduled == Some((tick_gen, priority as u8)) {
+            self.scheduled = None;
+        }
     }
 }
 
@@ -465,7 +491,7 @@ fn fire_stage(
 #[derive(Debug, Clone)]
 struct SampledState {
     delay: u8,
-    queue: std::collections::VecDeque<(u32, u8)>,
+    queue: SmallVec<[(u32, u8); 2]>,
     /// Function value at the last sample. Only changes to this
     /// value can ever become visible downstream, so input changes
     /// that keep it (a cone whose output does not move) do not
@@ -476,16 +502,24 @@ struct SampledState {
 }
 
 impl SampledState {
-    fn new(delay: u8, _input: (u8, u8), output: u8) -> SampledState {
+    fn new(delay: u8, last_sampled_output: u8, output: u8) -> SampledState {
+        // A declared output disagreeing with the function at the
+        // current input (hand-written RIL) repairs itself at the
+        // compile-time correction tick, generation 1.
+        let mut queue = SmallVec::new();
+        if output != last_sampled_output {
+            queue.push((1, last_sampled_output));
+        }
         SampledState {
             delay: delay.max(1),
-            queue: Default::default(),
-            last_sampled_output: output,
+            queue,
+            last_sampled_output,
             output,
             book: Default::default(),
         }
     }
 
+    #[inline]
     fn update(&mut self, output: u8, tick_gen: u32) -> Schedules {
         let mut schedules = Schedules::new();
         if self.last_sampled_output != output || !self.queue.is_empty() {
@@ -499,25 +533,21 @@ impl SampledState {
         schedules
     }
 
-    /// Sample and deliver. `eval` computes the cone function.
-    fn tick(
-        &mut self,
-        input: (u8, u8),
-        tick_gen: u32,
-        eval: impl Fn(u8, u8) -> u8,
-    ) -> (u8, Schedules) {
+    /// Sample (the caller evaluated the function at the current
+    /// input) and deliver due queue entries.
+    #[inline]
+    fn tick(&mut self, sampled_output: u8, tick_gen: u32) -> (u8, Schedules) {
         self.book.fired(tick_gen, TickPriority::Normal);
-        let sampled_output = eval(input.0, input.1);
         if self.last_sampled_output != sampled_output {
             self.last_sampled_output = sampled_output;
             let due = tick_gen.wrapping_add(self.delay as u32 - 1);
-            self.queue.push_back((due, sampled_output));
+            self.queue.push((due, sampled_output));
         }
-        while let Some(&(due, value)) = self.queue.front() {
+        while let Some(&(due, value)) = self.queue.first() {
             if due != tick_gen {
                 break;
             }
-            self.queue.pop_front();
+            self.queue.remove(0);
             self.output = value;
         }
         let mut schedules = Schedules::new();
@@ -552,16 +582,27 @@ impl LutState {
         stages: &[Lut1Stage],
         delay: u8,
         sampled: bool,
+        relaxed: bool,
         input_power: u8,
+        declared_output: u8,
     ) -> LutState {
-        if sampled {
+        if sampled || relaxed {
+            // Relaxed mode runs staged pipelines as sampled table
+            // lookups with the same total delay: tick-boundary
+            // outputs match when inputs are stable across each
+            // interval, short pulses are not extended.
+            let delay = if sampled {
+                delay
+            } else {
+                stages.len().max(1) as u8
+            };
             return LutState {
                 table,
                 stages: Vec::new(),
                 sampled: Some(SampledState::new(
                     delay,
-                    (input_power, 0),
-                    table[input_power as usize],
+                    table[input_power.min(15) as usize],
+                    declared_output,
                 )),
                 book: Default::default(),
             };
@@ -616,11 +657,23 @@ impl LutState {
     }
 
     pub fn output(&self) -> u8 {
-        if self.stages.is_empty() {
+        if let Some(sampled) = &self.sampled {
+            sampled.output
+        } else if self.stages.is_empty() {
             self.table[0]
         } else {
             self.stage_output(self.stages.len() - 1)
         }
+    }
+
+    /// Function value at the given input, for compile-time
+    /// initial-state correction of sampled/relaxed nodes.
+    pub fn function_output(&self, input_power: u8) -> u8 {
+        self.table[input_power.min(15) as usize]
+    }
+
+    pub fn is_sampled(&self) -> bool {
+        self.sampled.is_some()
     }
 
     /// Record the compile-time correction tick (due generation 1)
@@ -672,7 +725,7 @@ impl LutState {
     ) -> Option<(u8, Schedules)> {
         if let Some(sampled) = &mut self.sampled {
             let table = self.table;
-            return Some(sampled.tick((input_power, 0), tick_gen, |a, _| table[a as usize]));
+            return Some(sampled.tick(table[input_power.min(15) as usize], tick_gen));
         }
         // Staged LUTs only tick at Higher (depowering) and High
         // (powering). A tick at any other priority can only come
@@ -746,26 +799,34 @@ enum Lut2Function {
 }
 
 impl Lut2State {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         table: &[u8; 256],
         stages: &[Lut2Stage],
         delay: u8,
         sampled: bool,
+        relaxed: bool,
         input_a: u8,
         input_b: u8,
+        declared_output: u8,
     ) -> Lut2State {
         let function = match AnalogFormula::fit(table) {
             Some(formula) => Lut2Function::Formula(formula),
             None => Lut2Function::Table(Box::new(*table)),
         };
-        if sampled {
+        if sampled || relaxed {
+            let delay = if sampled {
+                delay
+            } else {
+                stages.len().max(1) as u8
+            };
             return Lut2State {
                 function,
                 stages: Vec::new(),
                 sampled: Some(SampledState::new(
                     delay,
-                    (input_a, input_b),
-                    table[input_a as usize * 16 + input_b as usize],
+                    table[input_a.min(15) as usize * 16 + input_b.min(15) as usize],
+                    declared_output,
                 )),
                 book: Default::default(),
             };
@@ -884,7 +945,9 @@ impl Lut2State {
     }
 
     pub fn output(&self) -> u8 {
-        if self.stages.is_empty() {
+        if let Some(sampled) = &self.sampled {
+            sampled.output
+        } else if self.stages.is_empty() {
             self.eval(0, 0)
         } else {
             self.stage_output(self.stages.len() - 1)
@@ -903,8 +966,16 @@ impl Lut2State {
         }
     }
 
-    /// Record the compile-time correction tick (due generation 1)
-    /// so it exposes the internal output without consuming a batch.
+    /// Function value at the given inputs, for compile-time
+    /// initial-state correction of sampled/relaxed nodes.
+    pub fn function_output(&self, input_a: u8, input_b: u8) -> u8 {
+        self.eval(input_a.min(15), input_b.min(15))
+    }
+
+    pub fn is_sampled(&self) -> bool {
+        self.sampled.is_some()
+    }
+
     pub fn note_correction_tick(&mut self, priority: TickPriority) {
         self.note_external_tick(1, priority);
     }
@@ -974,21 +1045,9 @@ impl Lut2State {
         priority: TickPriority,
     ) -> Option<(u8, Schedules)> {
         if self.sampled.is_some() {
-            // Split borrows: evaluate through the function field
-            // while mutating the sampled state. (Cloning the table
-            // here made sampled LUTs slower than the cone they
-            // replaced.)
-            let Self {
-                function, sampled, ..
-            } = self;
-            let function = &*function;
-            if let Some(sampled) = sampled {
-                return Some(
-                    sampled.tick((input_a, input_b), tick_gen, |a, b| match function {
-                        Lut2Function::Formula(formula) => formula.eval(a, b),
-                        Lut2Function::Table(table) => table[a as usize * 16 + b as usize],
-                    }),
-                );
+            let output = self.eval(input_a, input_b);
+            if let Some(sampled) = &mut self.sampled {
+                return Some(sampled.tick(output, tick_gen));
             }
         }
         if priority != TickPriority::Higher && priority != TickPriority::High {
@@ -1041,6 +1100,84 @@ impl Lut2State {
             }
         }
         Some((self.output(), schedules))
+    }
+}
+
+/// Runtime state of a `TypedLut` node: sampled semantics over the
+/// mixed-radix group tuple of its inputs. Input slot updates arrive
+/// through typed forward links (see `ForwardLink::new_typed`); an
+/// update that stays within the same group is a no-op, which is
+/// where the partition pays off at runtime too.
+#[derive(Debug, Clone)]
+pub struct TypedLutState {
+    table: Box<[u8]>,
+    inputs: Box<[crate::compile_graph::TypedInput]>,
+    strides: SmallVec<[usize; 8]>,
+    groups: SmallVec<[u8; 8]>,
+    index: usize,
+    sampled: SampledState,
+}
+
+impl TypedLutState {
+    pub fn new(
+        table: Box<[u8]>,
+        inputs: Box<[crate::compile_graph::TypedInput]>,
+        delay: u8,
+        initial_strengths: &[u8],
+        declared_output: u8,
+    ) -> TypedLutState {
+        let mut strides = SmallVec::new();
+        let mut stride = 1usize;
+        for input in &inputs {
+            strides.push(stride);
+            stride *= input.groups.max(1) as usize;
+        }
+        let groups: SmallVec<[u8; 8]> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                input.group_of[initial_strengths.get(i).copied().unwrap_or(0).min(15) as usize]
+            })
+            .collect();
+        let index = groups
+            .iter()
+            .zip(&strides)
+            .map(|(group, stride)| *group as usize * stride)
+            .sum::<usize>()
+            .min(table.len().saturating_sub(1));
+        let sampled = SampledState::new(delay, table[index], declared_output);
+        TypedLutState {
+            table,
+            inputs,
+            strides,
+            groups,
+            index,
+            sampled,
+        }
+    }
+
+    pub fn function_output(&self) -> u8 {
+        self.table[self.index]
+    }
+
+    pub fn update(&mut self, slot: u8, strength: u8, tick_gen: u32) -> Schedules {
+        let slot = slot as usize;
+        if slot >= self.inputs.len() {
+            return Schedules::new();
+        }
+        let group = self.inputs[slot].group_of[strength.min(15) as usize];
+        if group == self.groups[slot] {
+            return Schedules::new();
+        }
+        self.index = self.index - self.groups[slot] as usize * self.strides[slot]
+            + group as usize * self.strides[slot];
+        self.groups[slot] = group;
+        self.sampled.update(self.function_output(), tick_gen)
+    }
+
+    pub fn tick(&mut self, tick_gen: u32) -> (u8, Schedules) {
+        let output = self.function_output();
+        self.sampled.tick(output, tick_gen)
     }
 }
 
@@ -1560,6 +1697,7 @@ impl LoopState {
         group: &LoopGroupState,
         write_offset: usize,
         tick_gen: u32,
+        cap: usize,
     ) -> Option<usize> {
         let period = group.period();
         if period == 0 || group.is_inverting() {
@@ -1570,11 +1708,11 @@ impl LoopState {
             if existing.wrapping_sub(tick_gen) <= arrival as u32 {
                 return None;
             }
-            if arrival > 15 {
+            if arrival > cap {
                 return None;
             }
         }
-        Some(arrival.min(15))
+        Some(arrival.min(cap))
     }
 
     pub fn clear_wakeup(&mut self, wakeup_gen: u32) {
@@ -1593,29 +1731,31 @@ impl LoopState {
         &self,
         group: &LoopGroupState,
         tick_gen: u32,
+        cap: usize,
     ) -> Option<(usize, TickPriority)> {
         if self.is_write() {
             return None;
         }
         let current = group.output_at(self.offset, tick_gen);
-        // The scheduler queue is 16 deep, so a wakeup is at most 15
-        // ticks out anyway; scanning further only to learn the
+        // Scanning past the scheduler horizon only to learn the
         // direction of a later change is wasted work (the priority
         // of a no-change wakeup does not matter, it reschedules).
-        for delay in 1..=15usize {
+        // The horizon is 15 ticks (the scheduler queue limit);
+        // relaxing it to the exact run boundary measured slower.
+        for delay in 1..=cap {
             let output = group.output_at(self.offset, tick_gen.wrapping_add(delay as u32));
             if output != current {
                 return Some((delay, self.wake_priority(output, current)));
             }
         }
-        // No change within 15 ticks. Wake periodically to recheck
+        // No change within the horizon. Wake periodically to recheck
         // unless the output is provably constant forever: every slot
         // holds the current value, the transform fixes it, and no
         // write overrides are pending.
         if group.is_constant(current) {
             None
         } else {
-            Some((15, self.wake_priority(current, current)))
+            Some((cap, self.wake_priority(current, current)))
         }
     }
 }

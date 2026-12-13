@@ -39,6 +39,7 @@ fn fold_node(graph: &mut CompileGraph, idx: NodeIdx) -> bool {
                 | NodeType::Torch
                 | NodeType::AnalogLut1 { .. }
                 | NodeType::AnalogLut2 { .. }
+                | NodeType::TypedLut { .. }
         )
     {
         return false;

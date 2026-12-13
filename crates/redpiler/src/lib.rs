@@ -34,10 +34,90 @@ fn block_powered_mut(block: &mut Block) -> Option<&mut bool> {
     })
 }
 
+/// Limits for n-input LUT abstraction. Table size is determined by
+/// the input type partitions (analog 16^n, Bool 2^n, 4NumSys 4^n
+/// entries), so the entry cap is the main knob: the default 256
+/// entries is the measured sweet spot (analog 2 inputs, Bool 6-8
+/// inputs, 4-value 4 inputs) where enumeration compile cost and
+/// table cache footprint stay small. Larger tables fold bigger
+/// cones but enumeration cost grows with entries x interior size
+/// and real circuits usually decompose into smaller cones anyway.
+/// Server-configurable (see `redpiler_lut_max_entries` etc. in
+/// Config.toml); deliberately not player-settable via compile
+/// flags, since a huge cap would let a player make compilation
+/// enumerate enormous tables.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub struct LutLimits {
+    /// Maximum table entries for one LUT (default 256).
+    pub max_entries: usize,
+    /// Maximum inputs for a typed (partition) LUT (default 6).
+    pub max_inputs: usize,
+    /// Automatic cone detection: minimum interior nodes (default 4;
+    /// smaller cones do not pay off the sampled-LUT fixed cost).
+    pub auto_cone_min_nodes: usize,
+    /// Automatic cone detection: maximum interior nodes (default
+    /// 1024; bounds enumeration compile cost).
+    pub auto_cone_max_nodes: usize,
+}
+
+impl Default for LutLimits {
+    fn default() -> Self {
+        LutLimits {
+            max_entries: 256,
+            max_inputs: 6,
+            auto_cone_min_nodes: 4,
+            auto_cone_max_nodes: 1024,
+        }
+    }
+}
+
+impl LutLimits {
+    /// Clamp to safe ranges: 0 or absurd values from config cannot
+    /// disable the 1-input layer LUT (16 entries), force unbounded
+    /// enumeration, or make the auto-cone thresholds incoherent.
+    /// Equivalence is preserved for every value; only how much
+    /// folds changes.
+    pub fn sanitized(self) -> LutLimits {
+        let max_entries = self.max_entries.clamp(16, 4096);
+        let max_inputs = self.max_inputs.clamp(2, 8);
+        let auto_cone_min_nodes = self.auto_cone_min_nodes.clamp(2, 64);
+        let auto_cone_max_nodes = self.auto_cone_max_nodes.clamp(auto_cone_min_nodes, 8192);
+        LutLimits {
+            max_entries,
+            max_inputs,
+            auto_cone_min_nodes,
+            auto_cone_max_nodes,
+        }
+    }
+
+    pub fn from_config_values(
+        max_entries: i64,
+        max_inputs: i64,
+        auto_cone_min_nodes: i64,
+        auto_cone_max_nodes: i64,
+    ) -> LutLimits {
+        LutLimits {
+            max_entries: max_entries.max(0) as usize,
+            max_inputs: max_inputs.max(0) as usize,
+            auto_cone_min_nodes: auto_cone_min_nodes.max(0) as usize,
+            auto_cone_max_nodes: auto_cone_max_nodes.max(0) as usize,
+        }
+        .sanitized()
+    }
+}
+
 #[derive(Default, PartialEq, Eq, Debug, Clone)]
 pub struct CompilerOptions {
     /// Enable optimization passes which may significantly increase compile times.
     pub optimize: bool,
+    /// Relaxed tick-boundary semantics for abstraction LUTs: staged
+    /// virtual-repeater pipelines run as sampled table lookups, so
+    /// short pulses that vanish before the sampling tick are not
+    /// extended and intra-tick intermediate outputs are not exposed.
+    /// Outputs at tick boundaries still match when inputs are stable
+    /// across each tick interval (clock-driven circuits). Opt-in;
+    /// the default is exact transient semantics.
+    pub relaxed: bool,
     /// Only flush lamp, button, lever, pressure plate, or trapdoor updates.
     pub io_only: bool,
     /// Update all blocks in the input region after reset.
@@ -71,6 +151,9 @@ pub struct CompilerOptions {
     /// Explicit port markers (position, marker), in addition to marker
     /// signs found in the world. Used by schematic paste and tests.
     pub port_markers: Vec<(BlockPos, signal_type::PortMarker)>,
+    /// n-input LUT / automatic cone limits. Set by the caller from
+    /// server config; not settable from compile flags.
+    pub lut_limits: LutLimits,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
@@ -114,6 +197,7 @@ impl CompilerOptions {
             }
             match option {
                 "--optimize" => self.optimize = true,
+                "--relaxed" => self.relaxed = true,
                 "--io-only" => self.io_only = true,
                 "--update" => self.update = true,
                 "--wire-dot-out" => self.wire_dot_out = true,
@@ -127,6 +211,7 @@ impl CompilerOptions {
                 let lower = c.to_lowercase().to_string();
                 match lower.as_str() {
                     "o" => self.optimize = true,
+                    "r" => self.relaxed = true,
                     "i" => self.io_only = true,
                     "u" => self.update = true,
                     "d" => self.wire_dot_out = true,
@@ -325,6 +410,8 @@ mod tests {
         let expected_options = CompilerOptions {
             io_only: true,
             optimize: true,
+            relaxed: false,
+            lut_limits: LutLimits::default(),
             update: true,
             export_dot_graph: false,
             wire_dot_out: false,
@@ -353,6 +440,21 @@ mod tests {
         assert!(!options.print_before_backend);
         assert_eq!(options.passes, None);
         // Trusted parsing (RIL test args) still accepts them.
+        assert!(CompilerOptions::parse("-or").relaxed);
+        assert!(CompilerOptions::parse("--relaxed").relaxed);
+        assert!(!CompilerOptions::parse("-o").relaxed);
+        // LutLimits clamping: 0 and huge config values are safe.
+        let limits = LutLimits::from_config_values(0, 0, 0, 0);
+        assert_eq!(limits.max_entries, 16);
+        assert_eq!(limits.max_inputs, 2);
+        assert_eq!(limits.auto_cone_min_nodes, 2);
+        assert!(limits.auto_cone_max_nodes >= limits.auto_cone_min_nodes);
+        let limits = LutLimits::from_config_values(i64::MAX, 100, 100, i64::MAX);
+        assert_eq!(limits.max_entries, 4096);
+        assert_eq!(limits.max_inputs, 8);
+        assert_eq!(limits.auto_cone_min_nodes, 64);
+        assert_eq!(limits.auto_cone_max_nodes, 8192);
+        assert_eq!(LutLimits::default().max_entries, 256);
         let trusted = CompilerOptions::parse_trusted("--passes=analog-lut --print-after-all");
         assert_eq!(trusted.passes.as_deref(), Some("analog-lut"));
         assert!(trusted.print_after_all);

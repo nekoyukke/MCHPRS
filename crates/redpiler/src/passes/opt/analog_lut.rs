@@ -41,7 +41,7 @@ use crate::compile_graph::{
     NodeIdx, NodeState, NodeType,
 };
 use crate::passes::{AnalysisInfos, Pass};
-use crate::{CompilerInput, CompilerOptions};
+use crate::{CompilerInput, CompilerOptions, LutLimits};
 use mchprs_world::World;
 use tracing::trace;
 
@@ -51,10 +51,11 @@ impl<W: World> Pass<W> for AnalogLut {
     fn run_pass(
         &self,
         graph: &mut CompileGraph,
-        _: &CompilerOptions,
+        options: &CompilerOptions,
         _: &CompilerInput<'_, W>,
         _: &mut AnalysisInfos,
     ) {
+        let limits: LutLimits = options.lut_limits.sanitized();
         let mut total_folded = 0;
         loop {
             let mut folded = 0;
@@ -74,8 +75,10 @@ impl<W: World> Pass<W> for AnalogLut {
         // Two one-input LUTs feeding the same sink are two repeater
         // layers merging into one point; merge them into a two-input
         // LUT, keeping both contribution banks so transients stay exact.
+        // The merged two-input table has 256 entries; respect the
+        // configured entry cap (the one-input 16-entry LUTs stay).
         let mut total_merged = 0;
-        while try_merge_lut_pair(graph) {
+        while limits.max_entries >= 256 && try_merge_lut_pair(graph) {
             total_merged += 1;
         }
         trace!("AnalogLut merged {} LUT pairs", total_merged);

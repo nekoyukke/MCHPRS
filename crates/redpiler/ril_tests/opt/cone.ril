@@ -1,0 +1,29 @@
+test_args "--passes=cone-abstract"
+
+# Automatic cone detection: four levers through identity and
+# pairwise-max comparator levels into a lamp fold into a Bool
+# typed_lut (16 entries) without any markers.
+circuit @bool_or_input {
+  %a = lever true
+  %b = lever false
+  %c = lever false
+  %d = lever false
+  %ia = comparator compare, none, false, 15, [%a:0], []
+  %ib = comparator compare, none, false, 0, [%b:0], []
+  %ic = comparator compare, none, false, 0, [%c:0], []
+  %id = comparator compare, none, false, 0, [%d:0], []
+  %mab = comparator compare, none, false, 15, [%ia:0, %ib:0], []
+  %mcd = comparator compare, none, false, 0, [%ic:0, %id:0], []
+  %mall = comparator compare, none, false, 15, [%mab:0, %mcd:0], []
+  %out = comparator compare, none, false, 15, [%mall:0], []
+  %lamp = lamp true, [%out:0]
+}
+
+test(@bool_or_input) circuit @bool_or {
+  %a = lever true
+  %b = lever false
+  %c = lever false
+  %d = lever false
+  %lamp = lamp true, [%13:0]
+  %13 = typed_lut 15, delay 4, inputs 4, [0, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15], [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], [%a:0, %b:0, %c:0, %d:0]
+}

@@ -50,6 +50,7 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
                 | NodeType::AnalogLut1 { .. }
                 | NodeType::AnalogLut2 { .. }
                 | NodeType::LoopMemory { .. }
+                | NodeType::TypedLut { .. }
         ) || !node.is_removable()
         {
             continue;
@@ -59,7 +60,7 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
             continue;
         };
 
-        if edge.weight().ty != LinkType::Default {
+        if edge.weight().ty != LinkType::Default || edge.weight().slot.is_some() {
             continue;
         }
 
@@ -72,6 +73,7 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
                 | NodeType::AnalogLut1 { .. }
                 | NodeType::AnalogLut2 { .. }
                 | NodeType::LoopMemory { .. }
+                | NodeType::TypedLut { .. }
         ) {
             continue;
         }

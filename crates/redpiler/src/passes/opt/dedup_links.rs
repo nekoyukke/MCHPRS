@@ -36,6 +36,7 @@ impl<W: World> Pass<W> for DedupLinks {
                     if other_edge.id() != edge_idx
                         && other_edge.source() == source_idx
                         && other_edge.weight().ty == edge.ty
+                        && other_edge.weight().slot == edge.slot
                         && other_edge.weight().ss <= edge.ss
                     {
                         should_remove = true;

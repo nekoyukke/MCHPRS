@@ -10,12 +10,14 @@ pub(super) fn update_node(
     noteblock_info: &mut [NoteBlockInfo],
     lut_states: &mut [LutState],
     lut2_states: &mut [Lut2State],
+    typed_lut_states: &mut [super::node::TypedLutState],
     lut_loop_states: &mut [super::node::LoopState],
     loop_groups: &mut [super::node::LoopGroupState],
     loop_readers: &[Vec<usize>],
     tick_gen: u32,
     nodes: &mut Nodes,
     node_id: NodeId,
+    typed_input: Option<(u8, u8)>,
 ) {
     let node = &mut nodes[node_id];
 
@@ -126,6 +128,15 @@ pub(super) fn update_node(
                 schedule_tick(scheduler, node_id, node, delay, priority);
             }
         }
+        NodeType::TypedLut { lut_id } => {
+            if let Some((slot, value)) = typed_input {
+                for (delay, priority) in
+                    typed_lut_states[lut_id as usize].update(slot, value, tick_gen)
+                {
+                    schedule_tick(scheduler, node_id, node, delay, priority);
+                }
+            }
+        }
         NodeType::LoopMemory { loop_id } => {
             // A write noticed at generation `tick_gen` (between ticks
             // or mid-tick) takes effect at generation `tick_gen + 1`,
@@ -168,6 +179,7 @@ pub(super) fn update_node(
                         &loop_groups[group_index],
                         write_offset,
                         tick_gen,
+                        15,
                     ) else {
                         continue;
                     };

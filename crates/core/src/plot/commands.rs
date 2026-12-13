@@ -192,6 +192,11 @@ impl Plot {
                     warn!("{}", msg);
                     self.players[player].send_system_message(msg);
                 }
+                if options.relaxed {
+                    let msg = "Relaxed mode: tick-boundary equivalence only. Short pulses that vanish before the sampling tick are not extended.";
+                    warn!("{}", msg);
+                    self.players[player].send_system_message(msg);
+                }
 
                 self.reset_redpiler();
                 self.start_redpiler(options);

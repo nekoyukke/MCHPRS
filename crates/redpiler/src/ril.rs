@@ -1,7 +1,7 @@
 use crate::analog_formula::AnalogFormula;
 use crate::compile_graph::{
     CompileGraph, CompileLink, CompileNode, Direction, EdgeRef, LinkType, LoopWriteMode, Lut1Stage,
-    Lut2Stage, NodeIdx, NodeState, NodeType, PortAnnotation,
+    Lut2Stage, NodeIdx, NodeState, NodeType, PortAnnotation, TypedInput,
 };
 use crate::signal_type::SignalType;
 use crate::string_replacer::StringReplacer;
@@ -305,6 +305,41 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
             }
             write!(f, ", {}, {}", inputs.default_inputs(), inputs.side_inputs())
         }
+        NodeType::TypedLut {
+            table,
+            inputs: typed_inputs,
+            delay,
+        } => {
+            write!(
+                f,
+                "typed_lut {}, delay {}, inputs {}, ",
+                node.state.output_strength,
+                (*delay).max(1),
+                typed_inputs.len()
+            )?;
+            dump_ss_list(f, table)?;
+            for input in typed_inputs.iter() {
+                write!(f, ", ")?;
+                dump_ss_list(f, &input.group_of)?;
+            }
+            // Inputs in slot order; the parser reassigns slots by
+            // list position.
+            let mut slot_edges: Vec<_> = ctx
+                .graph
+                .edges(ctx.node_idx, Direction::Incoming)
+                .filter(|edge| edge.weight().slot.is_some())
+                .collect();
+            slot_edges.sort_by_key(|edge| edge.weight().slot.unwrap());
+            write!(f, ", [")?;
+            for (i, edge) in slot_edges.iter().enumerate() {
+                if i != 0 {
+                    write!(f, ", ")?;
+                }
+                dump_node_name(f, ctx, edge.source())?;
+                write!(f, ":0")?;
+            }
+            write!(f, "]")
+        }
         NodeType::LoopMemory {
             slots,
             offset,
@@ -447,6 +482,8 @@ enum ComponentType {
     AnalogLut1,
     AnalogLut2,
     LoopMemory,
+    TypedLut,
+    BoolLut,
 }
 
 impl ComponentType {
@@ -485,6 +522,7 @@ enum TokenType {
     Table,
     Port,
     Delay,
+    Inputs,
     Sampled,
     Staged,
     Bool(bool),
@@ -595,6 +633,7 @@ impl TokenType {
             Comma => "','",
             Equals => "'='",
             Delay => "'delay'",
+            Inputs => "'inputs'",
             Sampled => "'sampled'",
             Staged => "'staged'",
         }
@@ -787,10 +826,13 @@ impl<'a> Lexer<'a> {
             "analog_lut1" => TokenType::ComponentType(ComponentType::AnalogLut1),
             "analog_lut2" => TokenType::ComponentType(ComponentType::AnalogLut2),
             "loop_memory" => TokenType::ComponentType(ComponentType::LoopMemory),
+            "typed_lut" => TokenType::ComponentType(ComponentType::TypedLut),
+            "bool_lut" => TokenType::ComponentType(ComponentType::BoolLut),
             "contrib" => TokenType::Contrib,
             "port" => TokenType::Port,
             "table" => TokenType::Table,
             "delay" => TokenType::Delay,
+            "inputs" => TokenType::Inputs,
             "sampled" => TokenType::Sampled,
             "staged" => TokenType::Staged,
             _ if AnalogFormula::from_name(&word).is_some() => {
@@ -1551,6 +1593,82 @@ impl Parser {
                     node_ty,
                 }
             }
+            ComponentType::TypedLut | ComponentType::BoolLut => {
+                let legacy_bool = component_ty == ComponentType::BoolLut;
+                let output_strength = self.expect_ss()?;
+                self.expect_token(&[TokenType::Comma])?;
+                self.expect_token(&[TokenType::Delay])?;
+                let delay = self.expect_delay()?;
+                self.expect_token(&[TokenType::Comma])?;
+                self.expect_token(&[TokenType::Inputs])?;
+                let (inputs_token, input_count) = self.expect_int()?;
+                if !(3..=8).contains(&input_count) {
+                    return Err(RILParserError::new(
+                        inputs_token.pos,
+                        "typed_lut inputs must be between 3 and 8",
+                    ));
+                }
+                self.expect_token(&[TokenType::Comma])?;
+                let (table, typed_inputs): (Box<[u8]>, Box<[TypedInput]>) = if legacy_bool {
+                    // Legacy bool_lut: 64-entry table, Bool partitions.
+                    let table = self.parse_ss_list::<64>()?;
+                    let entries = 1usize << input_count;
+                    (
+                        table[..entries].to_vec().into_boxed_slice(),
+                        vec![TypedInput::bool(); input_count as usize].into_boxed_slice(),
+                    )
+                } else {
+                    let table = self.parse_ss_list_vec(4096)?;
+                    let mut typed_inputs = Vec::new();
+                    for _ in 0..input_count {
+                        self.expect_token(&[TokenType::Comma])?;
+                        let group_of = self.parse_ss_list::<16>()?;
+                        let groups = group_of.iter().max().copied().unwrap_or(0) + 1;
+                        let input = TypedInput { group_of, groups };
+                        if !input.invariant_ok() {
+                            return Err(RILParserError::new(
+                                inputs_token.pos,
+                                "typed_lut input partition is invalid",
+                            ));
+                        }
+                        typed_inputs.push(input);
+                    }
+                    let entries = typed_inputs
+                        .iter()
+                        .try_fold(1usize, |acc, input| acc.checked_mul(input.groups as usize))
+                        .unwrap_or(usize::MAX);
+                    if entries != table.len() {
+                        return Err(RILParserError::new(
+                            inputs_token.pos,
+                            "typed_lut table size does not match input partitions",
+                        ));
+                    }
+                    (table.into_boxed_slice(), typed_inputs.into_boxed_slice())
+                };
+                self.expect_token(&[TokenType::Comma])?;
+                let mut inputs = self.parse_input_list(LinkType::Default)?;
+                if inputs.len() != input_count as usize
+                    || inputs.iter().any(|input| input.link.ss != 0)
+                {
+                    return Err(RILParserError::new(
+                        inputs_token.pos,
+                        "typed_lut input list must match the input count with weight 0",
+                    ));
+                }
+                for (slot, input) in inputs.iter_mut().enumerate() {
+                    input.link = CompileLink::typed_input(slot as u8);
+                }
+                ast::Component {
+                    name,
+                    inputs,
+                    node_state: NodeState::comparator(output_strength > 0, output_strength),
+                    node_ty: NodeType::TypedLut {
+                        table,
+                        inputs: typed_inputs,
+                        delay,
+                    },
+                }
+            }
             ComponentType::LoopMemory => {
                 let output_strength = self.expect_ss()?;
                 self.expect_token(&[TokenType::Comma])?;
@@ -1720,6 +1838,30 @@ impl Parser {
             *entry = value as u8;
         }
         self.expect_token(&[TokenType::RightBracket])?;
+        Ok(list)
+    }
+
+    fn parse_ss_list_vec(&mut self, max_len: usize) -> RILParserResult<Vec<u8>> {
+        self.expect_token(&[TokenType::LeftBracket])?;
+        let mut list = Vec::new();
+        loop {
+            if list.len() >= max_len {
+                return Err(RILParserError::new(
+                    self.tokens.peek().map(|token| token.pos).unwrap_or(0),
+                    "list too large",
+                ));
+            }
+            let (token, value) = self.expect_int()?;
+            if value > 15 {
+                return Err(RILParserError::new(token.pos, "entry out of range"));
+            }
+            list.push(value as u8);
+            let comma_or_bracket =
+                self.expect_token(&[TokenType::Comma, TokenType::RightBracket])?;
+            if comma_or_bracket.ty == TokenType::RightBracket {
+                break;
+            }
+        }
         Ok(list)
     }
 

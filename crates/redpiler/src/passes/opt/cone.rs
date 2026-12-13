@@ -1,9 +1,12 @@
 //! # [`ConeAbstract`]
 //!
-//! Abstracts a marker-delimited component cone into sampled LUT
-//! nodes. Input ports (`in:<name>:<type>`, one or two) and output
-//! ports (`out:<name>:<type>`) bound the cone; the interior is the
-//! set of nodes on paths from an input port to an output port.
+//! Abstracts a component cone into sampled LUT nodes. Cones are
+//! found two ways: marker-delimited (input ports
+//! `in:<name>:<type>`, one or two analog inputs or three to six
+//! provably-binary inputs, and output ports `out:<name>:<type>`),
+//! and automatically, by estimating the boundary of a levelized
+//! comparator component with no markers at all. Marker cones run
+//! first; automatic detection skips components touching a port.
 //!
 //! The interior must be a levelized comparator cone: comparators,
 //! constants, and already-sampled LUTs, no cycles, no pending ticks,
@@ -26,10 +29,10 @@
 
 use crate::compile_graph::{
     Annotations, CompileGraph, CompileLink, CompileNode, Direction, LinkType, NodeIdx, NodeState,
-    NodeType,
+    NodeType, TypedInput,
 };
 use crate::passes::{AnalysisInfos, Pass};
-use crate::{CompilerInput, CompilerOptions};
+use crate::{CompilerInput, CompilerOptions, LutLimits};
 use mchprs_blocks::blocks::ComparatorMode;
 use mchprs_world::World;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -41,12 +44,17 @@ impl<W: World> Pass<W> for ConeAbstract {
     fn run_pass(
         &self,
         graph: &mut CompileGraph,
-        _: &CompilerOptions,
+        options: &CompilerOptions,
         _: &CompilerInput<'_, W>,
         _: &mut AnalysisInfos,
     ) {
-        if try_abstract_cone(graph) {
+        let limits = options.lut_limits.sanitized();
+        if try_abstract_cone(graph, limits) {
             trace!("ConeAbstract replaced a marker-delimited cone");
+        }
+        let auto = try_abstract_auto_cones(graph, limits);
+        if auto > 0 {
+            trace!("ConeAbstract replaced {auto} automatic cones");
         }
     }
 
@@ -89,11 +97,12 @@ fn node_delay(ty: &NodeType) -> Option<u8> {
             sampled: true,
             ..
         } => Some(*delay),
+        NodeType::TypedLut { delay, .. } => Some(*delay),
         _ => None,
     }
 }
 
-pub fn try_abstract_cone(graph: &mut CompileGraph) -> bool {
+pub fn try_abstract_cone(graph: &mut CompileGraph, limits: LutLimits) -> bool {
     // Collect ports, then group outputs into components (outputs
     // whose backward-reachable interiors intersect) so unrelated
     // parts in the same plot do not block or contaminate each other.
@@ -148,8 +157,56 @@ pub fn try_abstract_cone(graph: &mut CompileGraph) -> bool {
             .copied()
             .filter(|idx| reach.contains(idx))
             .collect();
-        if try_abstract_cone_ports(graph, inputs, outputs) {
-            any = true;
+        // Three or more marked inputs fold as a typed cone: each
+        // input partition comes from its port type annotation, the
+        // table has one entry per group tuple (Bool 2^n, 4NumSys
+        // 4^n, ...), capped by the configured limits. Exactness is
+        // verified inside: full analog enumeration for <=4 inputs
+        // proves the function depends only on the group tuple; for
+        // more inputs only Bool partitions with provably-binary
+        // sources are accepted (an analog source annotated Bool
+        // could deliver intermediate strengths the table cannot
+        // represent, and 16^5 enumeration is not worth it).
+        if inputs.len() <= 2 {
+            if try_abstract_cone_ports(graph, inputs, outputs, None, None, false, limits) {
+                any = true;
+            }
+        } else if inputs.len() <= limits.max_inputs {
+            let typed: Option<Vec<(NodeIdx, TypedInput)>> = inputs
+                .iter()
+                .map(|idx| {
+                    let port = graph[*idx].annotations.port.as_ref()?;
+                    TypedInput::from_signal_type(&port.signal_type).map(|input| (*idx, input))
+                })
+                .collect();
+            if let Some(typed) = typed {
+                let entries = typed
+                    .iter()
+                    .try_fold(1usize, |acc, (_, input)| {
+                        acc.checked_mul(input.groups as usize)
+                    })
+                    .unwrap_or(usize::MAX);
+                let proof = typed.iter().all(|(idx, input)| {
+                    input.is_bool()
+                        && graph[*idx]
+                            .ty
+                            .is_binary_output(graph[*idx].state.output_strength)
+                });
+                if entries <= limits.max_entries
+                    && (inputs.len() <= 4 || proof)
+                    && try_abstract_cone_ports(
+                        graph,
+                        inputs,
+                        outputs,
+                        None,
+                        Some(typed),
+                        proof,
+                        limits,
+                    )
+                {
+                    any = true;
+                }
+            }
         }
     }
     any
@@ -159,11 +216,58 @@ fn try_abstract_cone_ports(
     graph: &mut CompileGraph,
     mut inputs: Vec<NodeIdx>,
     outputs: Vec<NodeIdx>,
+    predetermined_interior: Option<FxHashSet<NodeIdx>>,
+    typed: Option<Vec<(NodeIdx, TypedInput)>>,
+    typed_proof: bool,
+    limits: LutLimits,
 ) -> bool {
-    if inputs.is_empty() || inputs.len() > 2 || outputs.is_empty() {
+    let limits = limits.sanitized();
+    if outputs.is_empty() {
         return false;
     }
-    inputs.sort_by_key(|idx| graph[*idx].annotations.port.as_ref().unwrap().name.clone());
+    match &typed {
+        Some(typed) => {
+            let entries = typed
+                .iter()
+                .try_fold(1usize, |acc, (_, input)| {
+                    acc.checked_mul(input.groups as usize)
+                })
+                .unwrap_or(usize::MAX);
+            if !(3..=limits.max_inputs).contains(&inputs.len())
+                || typed.len() != inputs.len()
+                || entries > limits.max_entries
+            {
+                return false;
+            }
+        }
+        None => {
+            // Analog table: 16 entries for one input, 256 for two.
+            let entries = if inputs.len() == 1 { 16 } else { 256 };
+            if inputs.is_empty() || inputs.len() > 2 || entries > limits.max_entries {
+                return false;
+            }
+        }
+    }
+    if inputs
+        .iter()
+        .all(|idx| graph[*idx].annotations.port.is_some())
+    {
+        inputs.sort_by_key(|idx| graph[*idx].annotations.port.as_ref().unwrap().name.clone());
+    } else {
+        inputs.sort_by_key(|idx| idx.index());
+    }
+    let typed: Option<Vec<TypedInput>> = typed.map(|typed| {
+        inputs
+            .iter()
+            .map(|idx| {
+                typed
+                    .iter()
+                    .find(|(node, _)| node == idx)
+                    .map(|(_, input)| *input)
+                    .unwrap_or_else(TypedInput::bool)
+            })
+            .collect()
+    });
     let input_set: FxHashSet<NodeIdx> = inputs.iter().copied().collect();
     let output_set: FxHashSet<NodeIdx> = outputs.iter().copied().collect();
     if !input_set.is_disjoint(&output_set) {
@@ -190,11 +294,22 @@ fn try_abstract_cone_ports(
             }
         }
     }
-    let interior: FxHashSet<NodeIdx> = forward
+    let reachable: FxHashSet<NodeIdx> = forward
         .intersection(&backward)
         .copied()
-        .filter(|idx| !output_set.contains(idx))
+        .filter(|idx| !output_set.contains(idx) && !input_set.contains(idx))
         .collect();
+    let interior: FxHashSet<NodeIdx> = match predetermined_interior {
+        Some(interior) => {
+            // Automatic boundary estimation must not smuggle in
+            // nodes that are not on an input-to-output path.
+            if !interior.iter().all(|idx| reachable.contains(idx)) {
+                return false;
+            }
+            interior
+        }
+        None => reachable,
+    };
     if interior.is_empty() || interior.len() <= outputs.len() {
         return false;
     }
@@ -376,11 +491,12 @@ fn try_abstract_cone_ports(
         Constant(u8),
         Lut1([u8; 16]),
         Lut2(Box<[u8; 256]>),
+        TypedLut(Box<[u8]>, Box<[TypedInput]>),
     }
     struct EvalStep {
         kind: EvalKind,
-        // (value position, link weight, is side link)
-        edges: Vec<(usize, u8, bool)>,
+        // (value position, link weight, is side link, bool slot)
+        edges: Vec<(usize, u8, bool, Option<u8>)>,
     }
     let position: FxHashMap<NodeIdx, usize> = ordered
         .iter()
@@ -388,10 +504,8 @@ fn try_abstract_cone_ports(
         .map(|(pos, idx)| (*idx, pos))
         .collect();
     let input_pos = |idx: NodeIdx| -> Option<usize> {
-        if idx == inputs[0] {
-            Some(ordered.len())
-        } else if inputs.len() == 2 && idx == inputs[1] {
-            Some(ordered.len() + 1)
+        if let Some(i) = inputs.iter().position(|input| *input == idx) {
+            Some(ordered.len() + i)
         } else {
             position.get(&idx).copied()
         }
@@ -408,6 +522,9 @@ fn try_abstract_cone_ports(
             NodeType::Constant => EvalKind::Constant(graph[idx].state.output_strength),
             NodeType::AnalogLut1 { table, .. } => EvalKind::Lut1(*table),
             NodeType::AnalogLut2 { table, .. } => EvalKind::Lut2(table.clone()),
+            NodeType::TypedLut { table, inputs, .. } => {
+                EvalKind::TypedLut(table.clone(), inputs.clone())
+            }
             _ => return false,
         };
         let mut edges = Vec::new();
@@ -416,7 +533,12 @@ fn try_abstract_cone_ports(
                 let Some(pos) = input_pos(edge.source()) else {
                     return false;
                 };
-                edges.push((pos, edge.weight().ss, edge.weight().ty == LinkType::Side));
+                edges.push((
+                    pos,
+                    edge.weight().ss,
+                    edge.weight().ty == LinkType::Side,
+                    edge.weight().slot,
+                ));
             }
         }
         steps.push(EvalStep { kind, edges });
@@ -436,17 +558,18 @@ fn try_abstract_cone_ports(
         }
         plan_sources.push(sources);
     }
-    let mut values = vec![0u8; ordered.len() + 2];
-    let mut evaluate = |values: &mut [u8], a: u8, b: u8| {
-        values[ordered.len()] = a;
-        values[ordered.len() + 1] = b;
+    let mut values = vec![0u8; ordered.len() + 8];
+    let evaluate = |values: &mut [u8], input_values: &[u8]| {
+        for (i, value) in input_values.iter().enumerate() {
+            values[ordered.len() + i] = *value;
+        }
         for (pos, step) in steps.iter().enumerate() {
             values[pos] = match &step.kind {
                 EvalKind::Constant(value) => *value,
                 kind => {
                     let mut default_input = 0u8;
                     let mut side_input = 0u8;
-                    for &(src, weight, side) in &step.edges {
+                    for &(src, weight, side, _) in &step.edges {
                         let value = values[src].saturating_sub(weight);
                         if side {
                             side_input = side_input.max(value);
@@ -466,22 +589,56 @@ fn try_abstract_cone_ports(
                         EvalKind::Lut2(table) => {
                             table[default_input as usize * 16 + side_input as usize]
                         }
+                        EvalKind::TypedLut(table, typed_inputs) => {
+                            let mut index = 0usize;
+                            let mut stride = 1usize;
+                            for (slot, input) in typed_inputs.iter().enumerate() {
+                                let strength = step
+                                    .edges
+                                    .iter()
+                                    .find(|edge| edge.3 == Some(slot as u8))
+                                    .map(|edge| values[edge.0])
+                                    .unwrap_or(0);
+                                index +=
+                                    input.group_of[strength.min(15) as usize] as usize * stride;
+                                stride *= input.groups.max(1) as usize;
+                            }
+                            table[index.min(table.len().saturating_sub(1))]
+                        }
                         EvalKind::Constant(_) => unreachable!(),
                     }
                 }
             };
         }
     };
-    let combos: Vec<(u8, u8)> = if inputs.len() == 1 {
-        (0..16u8).map(|a| (a, 0)).collect()
+    // Analog cones enumerate every strength. Typed cones enumerate
+    // one representative per group tuple (mixed radix, first input
+    // least significant); exactness is verified below.
+    let combos: Vec<Vec<u8>> = if let Some(typed) = &typed {
+        let entries: usize = typed.iter().map(|input| input.groups as usize).product();
+        (0..entries)
+            .map(|index| {
+                let mut rest = index;
+                typed
+                    .iter()
+                    .map(|input| {
+                        let group = (rest % input.groups as usize) as u8;
+                        rest /= input.groups as usize;
+                        input.representative(group)
+                    })
+                    .collect()
+            })
+            .collect()
+    } else if inputs.len() == 1 {
+        (0..16u8).map(|a| vec![a]).collect()
     } else {
         (0..16u8)
-            .flat_map(|a| (0..16u8).map(move |b| (a, b)))
+            .flat_map(|a| (0..16u8).map(move |b| vec![a, b]))
             .collect()
     };
     // Evaluate each input combination once for all output plans.
-    for &(a, b) in &combos {
-        evaluate(&mut values, a, b);
+    for combo in &combos {
+        evaluate(&mut values, combo);
         for (plan, sources) in plans.iter_mut().zip(&plan_sources) {
             let delivered = sources
                 .iter()
@@ -494,26 +651,74 @@ fn try_abstract_cone_ports(
 
     // Initial-state consistency: current interior outputs must match
     // the function at the current input strengths.
-    let current_a = graph[inputs[0]].state.output_strength.min(15);
-    let current_b = if inputs.len() == 2 {
-        graph[inputs[1]].state.output_strength.min(15)
-    } else {
-        0
-    };
-    evaluate(&mut values, current_a, current_b);
+    let current: Vec<u8> = inputs
+        .iter()
+        .map(|idx| graph[*idx].state.output_strength.min(15))
+        .collect();
+    evaluate(&mut values, &current);
     for &idx in &interior {
         if graph[idx].state.output_strength != values[position[&idx]] {
             return false;
         }
     }
 
+    // Typed exactness: the table was built from group
+    // representatives, so prove the cone function depends only on
+    // the group tuple. With provably-binary Bool sources that is
+    // already guaranteed; otherwise (<=4 inputs, enforced by the
+    // caller) enumerate every analog combination and compare.
+    if let Some(typed) = &typed {
+        if !typed_proof {
+            if inputs.len() > 4 {
+                return false;
+            }
+            let total = 16usize.pow(inputs.len() as u32);
+            for combo_index in 0..total {
+                let mut rest = combo_index;
+                let combo: Vec<u8> = (0..inputs.len())
+                    .map(|_| {
+                        let value = (rest % 16) as u8;
+                        rest /= 16;
+                        value
+                    })
+                    .collect();
+                let mut index = 0usize;
+                let mut stride = 1usize;
+                for (i, input) in typed.iter().enumerate() {
+                    index += input.group_of[combo[i] as usize] as usize * stride;
+                    stride *= input.groups as usize;
+                }
+                evaluate(&mut values, &combo);
+                for (plan, sources) in plans.iter().zip(&plan_sources) {
+                    let delivered = sources
+                        .iter()
+                        .map(|&(pos, weight)| values[pos].saturating_sub(weight))
+                        .max()
+                        .unwrap_or(0);
+                    if delivered != plan.table[index] {
+                        return false;
+                    }
+                }
+            }
+        }
+        // The partition is verified (by proof or enumeration).
+        for &idx in &inputs {
+            if let Some(port) = &mut graph[idx].annotations.port {
+                port.verified = Some(true);
+            }
+        }
+    }
+
     // Type checks, recorded on the port annotations. The full table
     // is exact for every input value, so a violated input group does
-    // not block replacement; it is recorded as unverified.
-    for (input_index, &idx) in inputs.iter().enumerate() {
-        let respects = {
-            let port = graph[idx].annotations.port.as_ref().unwrap();
-            plans.iter().all(|plan| {
+    // not block replacement; it is recorded as unverified. Automatic
+    // cones have no annotations to record on.
+    if typed.is_none() {
+        for (input_index, &idx) in inputs.iter().enumerate() {
+            let Some(port) = &graph[idx].annotations.port else {
+                continue;
+            };
+            let respects = plans.iter().all(|plan| {
                 (0..16u8).all(|x| {
                     (0..16u8).all(|y| {
                         if !port.signal_type.equivalent(x, y) {
@@ -532,33 +737,40 @@ fn try_abstract_cone_ports(
                         }
                     })
                 })
-            })
-        };
-        // A type that distinguishes Empty from driven 0 cannot be
-        // verified by strength enumeration alone (there is no
-        // runtime Empty), so do not claim verification for it.
-        let respects = respects
-            && !graph[idx]
-                .annotations
-                .port
-                .as_ref()
-                .unwrap()
-                .signal_type
-                .has_empty();
-        graph[idx].annotations.port.as_mut().unwrap().verified = Some(respects);
+            });
+            // A type that distinguishes Empty from driven 0 cannot be
+            // verified by strength enumeration alone (there is no
+            // runtime Empty), so do not claim verification for it.
+            let respects = respects && !port.signal_type.has_empty();
+            graph[idx].annotations.port.as_mut().unwrap().verified = Some(respects);
+        }
     }
 
-    // Replace: one sampled LUT per output port.
+    // Replace: one sampled LUT per output.
     for plan in plans {
         let initial = {
-            let index = if inputs.len() == 1 {
-                current_a as usize
+            let index = if let Some(typed) = &typed {
+                let mut index = 0usize;
+                let mut stride = 1usize;
+                for (i, input) in typed.iter().enumerate() {
+                    index += input.group_of[current[i] as usize] as usize * stride;
+                    stride *= input.groups as usize;
+                }
+                index
+            } else if inputs.len() == 1 {
+                current[0] as usize
             } else {
-                current_a as usize * 16 + current_b as usize
+                current[0] as usize * 16 + current[1] as usize
             };
             plan.table[index]
         };
-        let ty = if inputs.len() == 1 {
+        let ty = if let Some(typed) = &typed {
+            NodeType::TypedLut {
+                table: plan.table.clone().into_boxed_slice(),
+                inputs: typed.clone().into_boxed_slice(),
+                delay: plan.delay,
+            }
+        } else if inputs.len() == 1 {
             let mut table = [0u8; 16];
             table.copy_from_slice(&plan.table);
             NodeType::AnalogLut1 {
@@ -586,27 +798,263 @@ fn try_abstract_cone_ports(
             is_output: false,
             annotations: Annotations::default(),
         });
-        graph.add_edge(inputs[0], lut, CompileLink::default(0));
-        if inputs.len() == 2 {
-            graph.add_edge(inputs[1], lut, CompileLink::side(0));
+        if typed.is_some() {
+            for (i, &input) in inputs.iter().enumerate() {
+                graph.add_edge(input, lut, CompileLink::typed_input(i as u8));
+            }
+        } else {
+            graph.add_edge(inputs[0], lut, CompileLink::default(0));
+            if inputs.len() == 2 {
+                graph.add_edge(inputs[1], lut, CompileLink::side(0));
+            }
         }
         graph.add_edge(lut, plan.idx, CompileLink::new(plan.link_ty, 0));
         // The enumerated table is classified by the output type,
         // but an external contribution to the sink is not part of
         // the enumeration, so verification is only claimed without one.
-        let port = graph[plan.idx].annotations.port.as_mut().unwrap();
-        // Empty has no runtime representation, so a type that
-        // distinguishes it cannot be claimed verified either.
-        port.verified = if plan.external || port.signal_type.has_empty() {
-            None
-        } else {
-            Some(true)
-        };
+        if let Some(port) = &mut graph[plan.idx].annotations.port {
+            // Empty has no runtime representation, so a type that
+            // distinguishes it cannot be claimed verified either.
+            port.verified = if plan.external || port.signal_type.has_empty() {
+                None
+            } else {
+                Some(true)
+            };
+        }
     }
     for idx in interior {
         graph.remove_node(idx);
     }
     true
+}
+
+/// Automatic cone detection: estimate the boundary of a levelized
+/// comparator component with no markers, so a pasted build benefits
+/// without signs. Candidate interior nodes are comparators (not
+/// facing a diode), sampled LUTs, and boolean LUTs that are
+/// removable and unannotated. A candidate feeding several distinct
+/// targets is a separator instead of interior: a shared operand
+/// source then stays a boundary input of each component it feeds,
+/// rather than merging every consumer into one huge component.
+/// Components are the connected candidate sets; boundary inputs are
+/// their external predecessors and outputs their external
+/// successors. A component folds only under conservative conditions
+/// (1-2 analog inputs, or 3+ provably-binary Bool inputs within
+/// the configured `LutLimits`; 1-8 outputs; at least
+/// `auto_cone_min_nodes` interior nodes and at least 2 more
+/// interior nodes than outputs, so small cones whose sampled-LUT
+/// fixed cost would not pay off are left alone; at most
+/// `auto_cone_max_nodes` interior nodes to bound enumeration cost;
+/// no contact with marker ports, which run first
+/// and keep priority), and only after the same full enumeration and
+/// initial-state verification as a marked cone. Anything else is
+/// left alone. Returns the number of cones replaced.
+pub fn try_abstract_auto_cones(graph: &mut CompileGraph, limits: LutLimits) -> usize {
+    let limits = limits.sanitized();
+    fn candidate(graph: &CompileGraph, idx: NodeIdx) -> bool {
+        let node = &graph[idx];
+        if !node.is_removable() || node.annotations.port.is_some() {
+            return false;
+        }
+        if node_delay(&node.ty).is_none() || matches!(node.ty, NodeType::Constant) {
+            return false;
+        }
+        // Fanout to several distinct targets: separator (see above).
+        let mut targets: Vec<NodeIdx> = graph.neighbors(idx, Direction::Outgoing).collect();
+        targets.sort_by_key(|target| target.index());
+        targets.dedup();
+        targets.len() <= 1
+    }
+
+    let mut replaced = 0;
+    // Each replacement removes at least two more nodes than it
+    // adds, so this terminates; the bound is only a safety net.
+    for _ in 0..graph.node_bound().max(1) {
+        let candidates: FxHashSet<NodeIdx> = graph
+            .node_indices()
+            .filter(|idx| candidate(graph, *idx))
+            .collect();
+        if candidates.is_empty() {
+            break;
+        }
+        // Connected components over candidate-candidate edges.
+        let mut components: Vec<FxHashSet<NodeIdx>> = Vec::new();
+        let mut unseen = candidates.clone();
+        while let Some(&seed) = unseen.iter().next() {
+            let mut component: FxHashSet<NodeIdx> = FxHashSet::default();
+            let mut stack = vec![seed];
+            unseen.remove(&seed);
+            while let Some(idx) = stack.pop() {
+                component.insert(idx);
+                for next in graph
+                    .neighbors(idx, Direction::Outgoing)
+                    .chain(graph.neighbors(idx, Direction::Incoming))
+                {
+                    if candidates.contains(&next) && unseen.remove(&next) {
+                        stack.push(next);
+                    }
+                }
+            }
+            components.push(component);
+        }
+        // Deterministic order: largest components first (they pay
+        // off most), then by lowest node index.
+        components.sort_by_key(|component| {
+            (
+                std::cmp::Reverse(component.len()),
+                component.iter().map(|idx| idx.index()).min().unwrap_or(0),
+            )
+        });
+
+        let mut folded_this_sweep = 0;
+        for component in components {
+            if component.len() < limits.auto_cone_min_nodes
+                || component.len() > limits.auto_cone_max_nodes
+            {
+                continue;
+            }
+            // A previous fold in this sweep may have removed nodes
+            // of a later component only if they overlapped, which
+            // components do not; shared boundary nodes survive.
+            if !component.iter().all(|idx| graph.contains_node(*idx)) {
+                continue;
+            }
+            let mut inputs: Vec<NodeIdx> = Vec::new();
+            let mut outputs: Vec<NodeIdx> = Vec::new();
+            let mut touches_port = false;
+            for &idx in &component {
+                for edge in graph.edges(idx, Direction::Incoming) {
+                    let source = edge.source();
+                    if component.contains(&source) {
+                        continue;
+                    }
+                    if graph[source].annotations.port.is_some() {
+                        touches_port = true;
+                    }
+                    if graph[source].ty != NodeType::Constant && !inputs.contains(&source) {
+                        inputs.push(source);
+                    }
+                }
+                for edge in graph.edges(idx, Direction::Outgoing) {
+                    let target = edge.target();
+                    if component.contains(&target) {
+                        continue;
+                    }
+                    if graph[target].annotations.port.is_some() {
+                        touches_port = true;
+                    }
+                    if !outputs.contains(&target) {
+                        outputs.push(target);
+                    }
+                }
+            }
+            if touches_port
+                || outputs.is_empty()
+                || outputs.len() > 8
+                || component.len() < outputs.len() + 2
+                || inputs.iter().any(|idx| outputs.contains(idx))
+            {
+                continue;
+            }
+            // Automatic cones only feed outputs whose observation
+            // timing a sampled LUT reproduces exactly: immediate
+            // observers (lamp/trapdoor/note/wire) and nodes ticking
+            // at Higher/High priority (repeaters, staged LUTs, loop
+            // ports), which fire before the LUT's Normal delivery
+            // just as they fire before the original last
+            // comparator. A downstream comparator/torch/sampled LUT
+            // ticks at Normal priority and can sample the cone
+            // output in the same tick in an order the single LUT
+            // entry cannot reproduce (auto-cone fuzzing found this:
+            // the sink sampled the new value one tick early).
+            // Marked cones keep the user's explicit boundary and
+            // the documented same-tick ordering approximation.
+            if outputs.iter().any(|idx| {
+                !matches!(
+                    graph[*idx].ty,
+                    NodeType::Lamp
+                        | NodeType::Trapdoor
+                        | NodeType::NoteBlock { .. }
+                        | NodeType::Wire
+                        | NodeType::Repeater { .. }
+                        | NodeType::LoopMemory { .. }
+                        | NodeType::AnalogLut1 { sampled: false, .. }
+                        | NodeType::AnalogLut2 { sampled: false, .. }
+                )
+            }) {
+                continue;
+            }
+            inputs.sort_by_key(|idx| idx.index());
+            outputs.sort_by_key(|idx| idx.index());
+            // Never fold a segment of a feedback loop: if an output
+            // can reach a boundary input or the interior again, the
+            // sampled replacement's transient behavior inside the
+            // loop is not the enumeration's business (a pending
+            // boundary element and same-tick ordering decide what
+            // circulates). Comparator-ring fuzzing produced exactly
+            // this counterexample. Marked cones are the user's
+            // explicit boundary choice; automatic ones stay acyclic.
+            {
+                let mut seen: FxHashSet<NodeIdx> = FxHashSet::default();
+                let mut stack: Vec<NodeIdx> = outputs.clone();
+                let mut feedback = false;
+                while let Some(idx) = stack.pop() {
+                    if inputs.contains(&idx) || component.contains(&idx) {
+                        feedback = true;
+                        break;
+                    }
+                    if seen.insert(idx) {
+                        stack.extend(graph.neighbors(idx, Direction::Outgoing));
+                    }
+                }
+                if feedback {
+                    continue;
+                }
+            }
+            // Automatic typed cones only guess the Bool partition,
+            // and only with provably-binary boundary sources. Other
+            // partitions (4NumSys etc.) need a marker annotation to
+            // suggest them; guessing partitions for analog inputs
+            // would spend full-enumeration compile time on spec.
+            let typed = if inputs.len() > 2
+                && inputs.len() <= limits.max_inputs
+                && (1usize << inputs.len()) <= limits.max_entries
+                && inputs.iter().all(|idx| {
+                    graph[*idx]
+                        .ty
+                        .is_binary_output(graph[*idx].state.output_strength)
+                }) {
+                Some(
+                    inputs
+                        .iter()
+                        .map(|idx| (*idx, TypedInput::bool()))
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            if inputs.is_empty() || (inputs.len() > 2 && typed.is_none()) {
+                continue;
+            }
+            let proof = typed.is_some();
+            if try_abstract_cone_ports(
+                graph,
+                inputs,
+                outputs,
+                Some(component),
+                typed,
+                proof,
+                limits,
+            ) {
+                folded_this_sweep += 1;
+            }
+        }
+        replaced += folded_this_sweep;
+        if folded_this_sweep == 0 {
+            break;
+        }
+    }
+    replaced
 }
 
 #[cfg(test)]
@@ -629,11 +1077,17 @@ mod tests {
     }
 
     fn port(name: &str, is_input: bool, ty: &str) -> PortAnnotation {
+        let signal_type = if ty == "4NumSys" {
+            crate::signal_type::SignalType::parse("4NumSys := [0:3] | [4:7] | [8:11] | [12:15]")
+                .unwrap()
+        } else {
+            SignalTypeRegistry::default().get(ty).unwrap().clone()
+        };
         PortAnnotation {
             name: name.to_owned(),
             is_input,
             type_name: ty.to_owned(),
-            signal_type: SignalTypeRegistry::default().get(ty).unwrap().clone(),
+            signal_type,
             verified: None,
         }
     }
@@ -677,7 +1131,7 @@ mod tests {
     #[test]
     fn sub_cone_abstracts_to_sampled_formula_lut() {
         let (mut graph, _a, _b, lamp) = sub_cone(9, 5);
-        assert!(try_abstract_cone(&mut graph));
+        assert!(try_abstract_cone(&mut graph, LutLimits::default()));
         let luts: Vec<_> = graph
             .all_node_weights()
             .filter_map(|node| match &node.ty {
@@ -748,7 +1202,7 @@ mod tests {
         graph.add_edge(l2, l3, CompileLink::side(0));
         graph.add_edge(l3, lamp_idx, CompileLink::default(0));
 
-        assert!(try_abstract_cone(&mut graph));
+        assert!(try_abstract_cone(&mut graph, LutLimits::default()));
         let luts: Vec<_> = graph
             .all_node_weights()
             .filter_map(|node| match &node.ty {
@@ -773,7 +1227,7 @@ mod tests {
                 break;
             }
         }
-        assert!(!try_abstract_cone(&mut graph));
+        assert!(!try_abstract_cone(&mut graph, LutLimits::default()));
     }
 
     #[test]
@@ -796,7 +1250,7 @@ mod tests {
         let extra = graph.add_node(comparator(ComparatorMode::Compare, 4));
         graph.add_edge(sub, extra, CompileLink::default(0));
         graph.add_edge(extra, lamp, CompileLink::default(0));
-        assert!(!try_abstract_cone(&mut graph));
+        assert!(!try_abstract_cone(&mut graph, LutLimits::default()));
     }
 
     #[test]
@@ -811,6 +1265,285 @@ mod tests {
             })
             .unwrap();
         graph.add_edge(interior, extra, CompileLink::default(0));
-        assert!(!try_abstract_cone(&mut graph));
+        assert!(!try_abstract_cone(&mut graph, LutLimits::default()));
+    }
+
+    /// Unmarked a-b chain of 4 comparators between two levers and a
+    /// lamp: automatic detection folds it without any signs.
+    #[test]
+    fn auto_cone_folds_unmarked_chain() {
+        let mut graph = CompileGraph::default();
+        let mut lever_a = node(NodeType::Lever, NodeState::simple(true));
+        lever_a.is_input = true;
+        let a = graph.add_node(lever_a);
+        let mut lever_b = node(NodeType::Lever, NodeState::simple(false));
+        lever_b.is_input = true;
+        let b = graph.add_node(lever_b);
+        let sub = graph.add_node(comparator(ComparatorMode::Subtract, 15));
+        graph.add_edge(a, sub, CompileLink::default(0));
+        graph.add_edge(b, sub, CompileLink::side(0));
+        let mut prev = sub;
+        for _ in 0..3 {
+            let identity = graph.add_node(comparator(ComparatorMode::Compare, 15));
+            graph.add_edge(prev, identity, CompileLink::default(0));
+            prev = identity;
+        }
+        let mut lamp = node(NodeType::Lamp, NodeState::simple(true));
+        lamp.is_output = true;
+        let lamp = graph.add_node(lamp);
+        graph.add_edge(prev, lamp, CompileLink::default(0));
+
+        assert_eq!(try_abstract_auto_cones(&mut graph, LutLimits::default()), 1);
+        let luts: Vec<_> = graph
+            .all_node_weights()
+            .filter_map(|node| match &node.ty {
+                NodeType::AnalogLut2 { table, delay, .. } => Some((table.clone(), *delay)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(luts.len(), 1);
+        assert_eq!(luts[0].1, 4);
+        assert_eq!(
+            AnalogFormula::fit(&luts[0].0),
+            Some(AnalogFormula::SubFloor)
+        );
+        assert_eq!(graph.node_count(), 4);
+    }
+
+    #[test]
+    fn auto_cone_leaves_small_and_feedback_components_alone() {
+        // Two comparators: below the size threshold.
+        let mut graph = CompileGraph::default();
+        let mut lever = node(NodeType::Lever, NodeState::simple(true));
+        lever.is_input = true;
+        let a = graph.add_node(lever);
+        let c1 = graph.add_node(comparator(ComparatorMode::Compare, 15));
+        let c2 = graph.add_node(comparator(ComparatorMode::Compare, 15));
+        let mut lamp = node(NodeType::Lamp, NodeState::simple(true));
+        lamp.is_output = true;
+        let lamp = graph.add_node(lamp);
+        graph.add_edge(a, c1, CompileLink::default(0));
+        graph.add_edge(c1, c2, CompileLink::default(0));
+        graph.add_edge(c2, lamp, CompileLink::default(0));
+        assert_eq!(try_abstract_auto_cones(&mut graph, LutLimits::default()), 0);
+
+        // A segment of a feedback ring (tap makes one element a
+        // separator): folding it broke comparator-ring fuzzing, so
+        // automatic detection refuses feedback components.
+        let mut graph = CompileGraph::default();
+        let ring: Vec<NodeIdx> = (0..7)
+            .map(|_| graph.add_node(comparator(ComparatorMode::Compare, 11)))
+            .collect();
+        for i in 0..7 {
+            graph.add_edge(ring[i], ring[(i + 1) % 7], CompileLink::default(0));
+        }
+        let mut lamp = node(NodeType::Lamp, NodeState::simple(true));
+        lamp.is_output = true;
+        let lamp = graph.add_node(lamp);
+        graph.add_edge(ring[6], lamp, CompileLink::default(0));
+        assert_eq!(try_abstract_auto_cones(&mut graph, LutLimits::default()), 0);
+    }
+
+    /// Four lever inputs through identity + pairwise-max levels:
+    /// automatic detection folds it into a 16-entry Bool TypedLut
+    /// (OR).
+    fn bool_or_graph(marked: bool, analog_sources: bool) -> CompileGraph {
+        let mut graph = CompileGraph::default();
+        let mut prev = Vec::new();
+        for i in 0..4 {
+            let on = i == 0;
+            let mut source = if analog_sources {
+                comparator(ComparatorMode::Compare, if on { 15 } else { 0 })
+            } else {
+                node(NodeType::Lever, NodeState::simple(on))
+            };
+            source.is_input = true;
+            if marked {
+                source.annotations.port = Some(port(&format!("in{i}"), true, "Bool"));
+            }
+            let source = graph.add_node(source);
+            let output = if on { 15 } else { 0 };
+            let identity = graph.add_node(comparator(ComparatorMode::Compare, output));
+            graph.add_edge(source, identity, CompileLink::default(0));
+            prev.push((identity, output));
+        }
+        while prev.len() > 1 {
+            let mut next = Vec::new();
+            for pair in prev.chunks(2) {
+                let output = pair[0].1.max(pair[1].1);
+                let merge = graph.add_node(comparator(ComparatorMode::Compare, output));
+                graph.add_edge(pair[0].0, merge, CompileLink::default(0));
+                graph.add_edge(pair[1].0, merge, CompileLink::default(0));
+                next.push((merge, output));
+            }
+            prev = next;
+        }
+        let (last, last_out) = prev[0];
+        let identity = graph.add_node(comparator(ComparatorMode::Compare, last_out));
+        graph.add_edge(last, identity, CompileLink::default(0));
+        let mut lamp = node(NodeType::Lamp, NodeState::simple(last_out > 0));
+        lamp.is_output = true;
+        if marked {
+            lamp.annotations.port = Some(port("y", false, "Bool"));
+        }
+        let lamp = graph.add_node(lamp);
+        graph.add_edge(identity, lamp, CompileLink::default(0));
+        graph
+    }
+
+    #[test]
+    fn bool_cone_folds_automatically_and_marked() {
+        for marked in [false, true] {
+            let mut graph = bool_or_graph(marked, false);
+            if marked {
+                assert!(try_abstract_cone(&mut graph, LutLimits::default()));
+            } else {
+                assert_eq!(try_abstract_auto_cones(&mut graph, LutLimits::default()), 1);
+            }
+            let luts: Vec<_> = graph
+                .all_node_weights()
+                .filter_map(|node| match &node.ty {
+                    NodeType::TypedLut {
+                        table,
+                        inputs,
+                        delay,
+                    } => Some((table.clone(), inputs.len(), *delay)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(luts.len(), 1, "marked={marked}");
+            assert_eq!(luts[0].1, 4);
+            assert_eq!(luts[0].2, 4);
+            assert_eq!(luts[0].0.len(), 16);
+            for mask in 0..16usize {
+                let expected = if mask != 0 { 15 } else { 0 };
+                assert_eq!(luts[0].0[mask], expected, "mask {mask}");
+            }
+        }
+        // Marked Bool annotation on analog sources: the OR cone
+        // distinguishes strengths inside the Bool group (1 vs 15),
+        // so full-enumeration invariance verification rejects it.
+        let mut graph = bool_or_graph(true, true);
+        assert!(!try_abstract_cone(&mut graph, LutLimits::default()));
+    }
+
+    #[test]
+    fn typed_4numsys_cone_folds_with_invariance_verification() {
+        // f(a,b,c) = 11 unless every input is in the top 4NumSys
+        // group [12:15]: level 1 is `11 compare side=input`
+        // (11 if input <= 11 else 0), then pairwise max. The
+        // function depends only on the group tuple, which full
+        // analog enumeration (16^3) verifies.
+        let mut graph = CompileGraph::default();
+        let mut prev = Vec::new();
+        for (i, value) in [13u8, 5, 0].into_iter().enumerate() {
+            let mut source = comparator(ComparatorMode::Compare, value);
+            source.is_input = true;
+            source.annotations.port = Some(port(&format!("in{i}"), true, "4NumSys"));
+            let source = graph.add_node(source);
+            let constant = graph.add_node(node(NodeType::Constant, NodeState::ss(11)));
+            let output = if value <= 11 { 11 } else { 0 };
+            let stage = graph.add_node(comparator(ComparatorMode::Compare, output));
+            graph.add_edge(constant, stage, CompileLink::default(0));
+            graph.add_edge(source, stage, CompileLink::side(0));
+            prev.push((stage, output));
+        }
+        // Merge levels: max of first two, delay the third.
+        let merge = graph.add_node(comparator(ComparatorMode::Compare, 11));
+        graph.add_edge(prev[0].0, merge, CompileLink::default(0));
+        graph.add_edge(prev[1].0, merge, CompileLink::default(0));
+        let delay = graph.add_node(comparator(ComparatorMode::Compare, prev[2].1));
+        graph.add_edge(prev[2].0, delay, CompileLink::default(0));
+        let last = graph.add_node(comparator(ComparatorMode::Compare, 11));
+        graph.add_edge(merge, last, CompileLink::default(0));
+        graph.add_edge(delay, last, CompileLink::default(0));
+        let mut lamp = node(NodeType::Lamp, NodeState::simple(true));
+        lamp.is_output = true;
+        lamp.annotations.port = Some(port("y", false, "Bool"));
+        let lamp = graph.add_node(lamp);
+        graph.add_edge(last, lamp, CompileLink::default(0));
+
+        assert!(try_abstract_cone(&mut graph, LutLimits::default()));
+        let luts: Vec<_> = graph
+            .all_node_weights()
+            .filter_map(|node| match &node.ty {
+                NodeType::TypedLut { table, inputs, .. } => Some((table.clone(), inputs.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(luts.len(), 1);
+        assert_eq!(luts[0].0.len(), 64); // 4^3 entries
+        assert!(luts[0].1.iter().all(|input| input.groups == 4));
+        // Only the all-top-group entry (3,3,3) is 0.
+        for (index, value) in luts[0].0.iter().enumerate() {
+            assert_eq!(*value, if index == 63 { 0 } else { 11 }, "index {index}");
+        }
+    }
+
+    #[test]
+    fn lut_limits_change_what_folds() {
+        // Bool OR cone (4 inputs, 16 entries): folds by default,
+        // rejected when max_inputs or max_entries is lowered, and
+        // when the auto-cone minimum size is raised above the
+        // interior. Equivalence is preserved either way; only the
+        // folded range changes.
+        let mut graph = bool_or_graph(false, false);
+        assert_eq!(
+            try_abstract_auto_cones(
+                &mut graph,
+                LutLimits {
+                    max_inputs: 3,
+                    ..Default::default()
+                }
+            ),
+            0
+        );
+        // max_entries below 16 is clamped to 16 (the 1-input layer
+        // LUT size), so the 16-entry Bool cone still folds.
+        let mut graph = bool_or_graph(false, false);
+        assert_eq!(
+            try_abstract_auto_cones(
+                &mut graph,
+                LutLimits {
+                    max_entries: 8,
+                    ..Default::default()
+                }
+            ),
+            1
+        );
+        let mut graph = bool_or_graph(false, false);
+        assert_eq!(
+            try_abstract_auto_cones(
+                &mut graph,
+                LutLimits {
+                    auto_cone_min_nodes: 64,
+                    ..Default::default()
+                }
+            ),
+            0
+        );
+        // Raising limits folds it again.
+        let mut graph = bool_or_graph(false, false);
+        assert_eq!(
+            try_abstract_auto_cones(
+                &mut graph,
+                LutLimits {
+                    max_entries: 4096,
+                    max_inputs: 8,
+                    ..Default::default()
+                }
+            ),
+            1
+        );
+        // Analog 2-input cone (256 entries) is rejected when the
+        // entry cap is lowered below 256.
+        let (mut graph, _a, _b, _lamp) = sub_cone(9, 5);
+        assert!(!try_abstract_cone(
+            &mut graph,
+            LutLimits {
+                max_entries: 64,
+                ..Default::default()
+            }
+        ));
     }
 }
