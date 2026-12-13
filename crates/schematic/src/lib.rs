@@ -202,14 +202,28 @@ fn parse_block(str: &str) -> Option<Block> {
 /// 512x384x512, so anything larger cannot be pasted anyway.
 const MAX_SCHEMATIC_VOLUME: u64 = 512 * 384 * 512;
 const MAX_SCHEMATIC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Cap on decompressed NBT. The compressed cap alone does not
+/// bound memory: a small gzip of zeros expands ~1000x, and the
+/// volume/palette caps only run after the NBT tree exists.
+const MAX_SCHEMATIC_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_REDPLIER_TYPES_BYTES: usize = 64 * 1024;
 
 pub fn load_schematic(path: &Path) -> Result<WorldEditClipboard> {
     if fs::metadata(path)?.len() > MAX_SCHEMATIC_FILE_BYTES {
         bail!("schematic file too large");
     }
-    let mut file = File::open(path)?;
-    let nbt = nbt::Blob::from_gzip_reader(&mut file)?;
+    let file = File::open(path)?;
+    let mut decompressed = Vec::new();
+    {
+        use std::io::Read;
+        let mut decoder =
+            flate2::read::GzDecoder::new(file).take(MAX_SCHEMATIC_DECOMPRESSED_BYTES + 1);
+        decoder.read_to_end(&mut decompressed)?;
+    }
+    if decompressed.len() as u64 > MAX_SCHEMATIC_DECOMPRESSED_BYTES {
+        bail!("schematic decompressed size too large");
+    }
+    let nbt = nbt::Blob::from_reader(&mut std::io::Cursor::new(decompressed))?;
 
     let root = if nbt.content.contains_key("Schematic") {
         nbt_as!(&nbt["Schematic"], nbt::Value::Compound)

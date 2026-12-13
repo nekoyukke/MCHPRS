@@ -793,52 +793,224 @@ fn gen_facing_diode(rng: &mut Rng) -> Circuit {
     }
 }
 
+/// CPU-like composite circuit: several ALU comparator cones
+/// (a-b / compare chains), an analog bus (repeater layers with
+/// branch taps), and register rings with taps and write levers.
+/// With `marked`, ALU cones carry in/out port annotations so
+/// ConeAbstract can fold them; without markers only the analog
+/// bus and rings abstract, as in a pasted build with no signs.
+fn build_cpu(
+    alu_units: usize,
+    cone_levels: usize,
+    bus_stages: usize,
+    rings: usize,
+    ring_n: usize,
+    ring_taps: usize,
+    marked: bool,
+) -> Circuit {
+    let mut graph = CompileGraph::default();
+    let mut ticks = Vec::new();
+    let mut sources = Vec::new();
+    let mut sinks = Vec::new();
+
+    let lever_source = |graph: &mut CompileGraph, value: u8| -> (NodeIdx, NodeIdx) {
+        let mut lever = node(CompileNodeType::Lever, NodeState::ss(value));
+        lever.state.powered = value > 0;
+        lever.is_input = true;
+        let lever = graph.add_node(lever);
+        let comp = graph.add_node(comparator(ComparatorMode::Compare, value));
+        graph.add_edge(lever, comp, CompileLink::default(0));
+        (lever, comp)
+    };
+
+    // ALU units: levelized comparator cones, two operands each.
+    for unit in 0..alu_units {
+        let a_val = 9u8;
+        let b_val = 5u8;
+        let (lever_a, a) = lever_source(&mut graph, a_val);
+        let (lever_b, b) = lever_source(&mut graph, b_val);
+        if marked {
+            graph[a].annotations.port = Some(port(&format!("a{unit}"), true, "Analog"));
+            graph[a].is_input = true;
+            graph[b].annotations.port = Some(port(&format!("b{unit}"), true, "Analog"));
+            graph[b].is_input = true;
+        }
+        let mut prev = a;
+        let mut prev_output = a_val;
+        for level in 0..cone_levels {
+            let mode = if level % 2 == 0 {
+                ComparatorMode::Subtract
+            } else {
+                ComparatorMode::Compare
+            };
+            let side = if level == 0 { b_val } else { 0 };
+            let output = match mode {
+                ComparatorMode::Subtract => prev_output.saturating_sub(side),
+                ComparatorMode::Compare => prev_output,
+            };
+            let idx = graph.add_node(comparator(mode, output));
+            graph.add_edge(prev, idx, CompileLink::default(0));
+            if level == 0 {
+                graph.add_edge(b, idx, CompileLink::side(0));
+            }
+            prev = idx;
+            prev_output = output;
+        }
+        let mut lamp = node(CompileNodeType::Lamp, NodeState::simple(prev_output > 0));
+        if marked {
+            lamp.annotations.port = Some(port(&format!("y{unit}"), false, "Bool"));
+            lamp.is_output = true;
+        }
+        let lamp = graph.add_node(lamp);
+        graph.add_edge(prev, lamp, CompileLink::default(0));
+        sources.extend([lever_a, lever_b]);
+        sinks.push(lamp);
+    }
+
+    // Analog bus: full repeater layers, one branch tap per stage.
+    {
+        let (source, comp) = lever_source(&mut graph, 0);
+        sources.push(source);
+        let mut prev = comp;
+        for _ in 0..bus_stages {
+            let sink = graph.add_node(comparator(ComparatorMode::Compare, 0));
+            for d in 0..15u8 {
+                let r = graph.add_node(repeater(false));
+                graph.add_edge(prev, r, CompileLink::default(d));
+                graph.add_edge(r, sink, CompileLink::default(14 - d));
+                if d == 7 {
+                    let lamp =
+                        graph.add_node(node(CompileNodeType::Lamp, NodeState::simple(false)));
+                    graph.add_edge(r, lamp, CompileLink::default(0));
+                    sinks.push(lamp);
+                }
+            }
+            prev = sink;
+        }
+        sinks.push(prev);
+    }
+
+    // Register rings: circulating pattern, taps, write lever.
+    for ring in 0..rings {
+        let pattern: Vec<bool> = (0..ring_n).map(|i| i < ring_n / 2).collect();
+        let pos_base = 10_000 + (ring * (ring_n + 16)) as i32;
+        let repeaters: Vec<NodeIdx> = pattern
+            .iter()
+            .enumerate()
+            .map(|(i, powered)| {
+                let mut r = repeater(*powered);
+                let pos = BlockPos::new(pos_base + i as i32, 0, 0);
+                r.block.push((pos, 0));
+                let pending = *powered != pattern[(i + ring_n - 1) % ring_n];
+                r.state.pending_tick = pending;
+                if pending {
+                    ticks.push(TickEntry {
+                        ticks_left: 1,
+                        tick_priority: if *powered {
+                            TickPriority::Higher
+                        } else {
+                            TickPriority::High
+                        },
+                        pos,
+                    });
+                }
+                graph.add_node(r)
+            })
+            .collect();
+        for i in 0..ring_n {
+            graph.add_edge(
+                repeaters[i],
+                repeaters[(i + 1) % ring_n],
+                CompileLink::default(0),
+            );
+        }
+        for t in 0..ring_taps {
+            let at = t * ring_n / ring_taps.max(1);
+            let tap = graph.add_node(comparator(
+                ComparatorMode::Compare,
+                if pattern[at] { 15 } else { 0 },
+            ));
+            graph.add_edge(repeaters[at], tap, CompileLink::default(0));
+            sinks.push(tap);
+        }
+        let lever = graph.add_node(node(CompileNodeType::Lever, NodeState::simple(false)));
+        graph.add_edge(lever, repeaters[ring_n / 10], CompileLink::default(0));
+        sources.push(lever);
+    }
+
+    Circuit {
+        graph,
+        sources,
+        sinks,
+        ticks,
+    }
+}
+
+fn gen_cpu(rng: &mut Rng) -> Circuit {
+    build_cpu(
+        1 + rng.below(4) as usize,
+        1 + rng.below(8) as usize,
+        rng.below(4) as usize,
+        rng.below(3) as usize,
+        4 + rng.below(28) as usize,
+        1 + rng.below(4) as usize,
+        rng.coin(),
+    )
+}
+
+#[test]
+fn fuzz_cpu_circuits_equivalence() {
+    for seed in 0..2_000u64 {
+        check_equivalence(0x188_0000 + seed, 80, gen_cpu);
+    }
+}
+
 #[test]
 fn fuzz_facing_diode_equivalence() {
-    for seed in 0..2_000u64 {
-        check_equivalence(0x77_0000 + seed, 60, gen_facing_diode);
+    for seed in 0..4_000u64 {
+        check_equivalence(0x177_0000 + seed, 60, gen_facing_diode);
     }
 }
 
 #[test]
 fn fuzz_repeater_layers_equivalence() {
     for seed in 0..10_000u64 {
-        check_equivalence(0x11_0000 + seed, 60, gen_layers);
+        check_equivalence(0x111_0000 + seed, 60, gen_layers);
     }
 }
 
 #[test]
 fn fuzz_comparator_cones_equivalence() {
     for seed in 0..5_000u64 {
-        check_equivalence(0x22_0000 + seed, 60, gen_cone);
+        check_equivalence(0x122_0000 + seed, 60, gen_cone);
     }
 }
 
 #[test]
 fn fuzz_repeater_rings_equivalence() {
     for seed in 0..10_000u64 {
-        check_equivalence(0x33_0000 + seed, 40, gen_ring);
+        check_equivalence(0x133_0000 + seed, 40, gen_ring);
     }
 }
 
 #[test]
 fn fuzz_not_rings_equivalence() {
     for seed in 0..5_000u64 {
-        check_equivalence(0x44_0000 + seed, 40, gen_not_ring);
+        check_equivalence(0x144_0000 + seed, 40, gen_not_ring);
     }
 }
 
 #[test]
 fn fuzz_comparator_rings_equivalence() {
     for seed in 0..5_000u64 {
-        check_equivalence(0x55_0000 + seed, 40, gen_comparator_ring);
+        check_equivalence(0x155_0000 + seed, 40, gen_comparator_ring);
     }
 }
 
 #[test]
 fn fuzz_mixed_circuits_equivalence() {
-    for seed in 0..2_000u64 {
-        check_equivalence(0x66_0000 + seed, 80, gen_mixed);
+    for seed in 0..4_000u64 {
+        check_equivalence(0x166_0000 + seed, 80, gen_mixed);
     }
 }
 
@@ -1347,6 +1519,29 @@ fn perf_measurements() {
             circuit((vec![lever], vec![tap]), graph, ticks)
         },
     );
+
+    // CPU-like composites, with and without ALU port markers.
+    // Dense = clock-driven datapath, sparse = fetch-like bursts.
+    for (name, alu, levels, bus, rings, ring_n, taps, ticks) in [
+        (
+            "cpu_small",
+            8usize,
+            10usize,
+            10usize,
+            2usize,
+            32usize,
+            4usize,
+            50_000u64,
+        ),
+        ("cpu_large", 32, 20, 50, 4, 128, 8, 20_000),
+    ] {
+        for marked in [true, false] {
+            let label = format!("{name}_{}", if marked { "marked" } else { "unmarked" });
+            measure(&label, ticks, &[Dense, Sparse, Pulse], move || {
+                build_cpu(alu, levels, bus, rings, ring_n, taps, marked)
+            });
+        }
+    }
 
     // Everything at once.
     measure("mixed", 20_000, &all, || {

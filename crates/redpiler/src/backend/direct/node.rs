@@ -163,7 +163,7 @@ pub enum NodeType {
     Wire,
     Constant,
     NoteBlock {
-        noteblock_id: u16,
+        noteblock_id: u32,
     },
     /// Index into the backend's LUT state storage, so that `Node` stays
     /// small enough to fit in a cache line.

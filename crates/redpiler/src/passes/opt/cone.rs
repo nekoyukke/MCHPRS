@@ -210,7 +210,14 @@ fn try_abstract_cone_ports(
         }
         for edge in graph.edges(idx, Direction::Incoming) {
             let source = edge.source();
-            if !interior.contains(&source) && !input_set.contains(&source) {
+            // Constants (container overrides) may feed the cone
+            // without being reachable from the input ports; they
+            // are fixed-value predecessors and are not removed,
+            // so sharing one with the outside is fine.
+            if !interior.contains(&source)
+                && !input_set.contains(&source)
+                && graph[source].ty != NodeType::Constant
+            {
                 return false;
             }
         }
@@ -237,7 +244,7 @@ fn try_abstract_cone_ports(
             let mut level: Option<u16> = None;
             for edge in graph.edges(idx, Direction::Incoming) {
                 let source = edge.source();
-                if graph[source].ty == NodeType::Constant && interior.contains(&source) {
+                if graph[source].ty == NodeType::Constant {
                     continue;
                 }
                 let Some(&pred_level) = levels.get(&source) else {
@@ -283,6 +290,19 @@ fn try_abstract_cone_ports(
         return false;
     }
     ordered.sort_by_key(|idx| levels[idx]);
+    // Constant predecessors get evaluation slots too (they are not
+    // interior and survive the replacement).
+    let mut constants: Vec<NodeIdx> = Vec::new();
+    for &idx in &interior {
+        for edge in graph.edges(idx, Direction::Incoming) {
+            let source = edge.source();
+            if graph[source].ty == NodeType::Constant && !constants.contains(&source) {
+                constants.push(source);
+            }
+        }
+    }
+    constants.extend(ordered);
+    let ordered = constants;
 
     // Per-output delay and link type of the cone contribution.
     struct OutputPlan {
@@ -574,8 +594,14 @@ fn try_abstract_cone_ports(
         // The enumerated table is classified by the output type,
         // but an external contribution to the sink is not part of
         // the enumeration, so verification is only claimed without one.
-        graph[plan.idx].annotations.port.as_mut().unwrap().verified =
-            if plan.external { None } else { Some(true) };
+        let port = graph[plan.idx].annotations.port.as_mut().unwrap();
+        // Empty has no runtime representation, so a type that
+        // distinguishes it cannot be claimed verified either.
+        port.verified = if plan.external || port.signal_type.has_empty() {
+            None
+        } else {
+            Some(true)
+        };
     }
     for idx in interior {
         graph.remove_node(idx);
@@ -677,6 +703,62 @@ mod tests {
         );
         // Interior comparators are gone; ports remain.
         assert_eq!(graph.node_count(), 4);
+    }
+
+    /// a + b cone from constants: 15 - ((15 - a) - b), with b
+    /// delayed one level so every path is levelized. Constants
+    /// (container overrides in a real build) feed the cone but are
+    /// not reachable from the input ports.
+    #[test]
+    fn add_cone_with_constants_abstracts() {
+        let (a, b) = (9u8, 5u8);
+        let mut graph = CompileGraph::default();
+        let mut in_a = comparator(ComparatorMode::Compare, a);
+        in_a.annotations.port = Some(port("a", true, "Analog"));
+        in_a.is_input = true;
+        let a_idx = graph.add_node(in_a);
+        let mut in_b = comparator(ComparatorMode::Compare, b);
+        in_b.annotations.port = Some(port("b", true, "Analog"));
+        in_b.is_input = true;
+        let b_idx = graph.add_node(in_b);
+        let constant =
+            |graph: &mut CompileGraph| graph.add_node(node(NodeType::Constant, NodeState::ss(15)));
+        let c1 = constant(&mut graph);
+        let c2 = constant(&mut graph);
+        let b_id = graph.add_node(comparator(ComparatorMode::Compare, b));
+        let l1 = graph.add_node(comparator(ComparatorMode::Subtract, 15 - a));
+        let l2 = graph.add_node(comparator(
+            ComparatorMode::Subtract,
+            (15 - a).saturating_sub(b),
+        ));
+        let l3 = graph.add_node(comparator(
+            ComparatorMode::Subtract,
+            15 - (15 - a).saturating_sub(b),
+        ));
+        let mut lamp = node(NodeType::Lamp, NodeState::simple(true));
+        lamp.annotations.port = Some(port("y", false, "Bool"));
+        lamp.is_output = true;
+        let lamp_idx = graph.add_node(lamp);
+        graph.add_edge(b_idx, b_id, CompileLink::default(0));
+        graph.add_edge(c1, l1, CompileLink::default(0));
+        graph.add_edge(a_idx, l1, CompileLink::side(0));
+        graph.add_edge(l1, l2, CompileLink::default(0));
+        graph.add_edge(b_id, l2, CompileLink::side(0));
+        graph.add_edge(c2, l3, CompileLink::default(0));
+        graph.add_edge(l2, l3, CompileLink::side(0));
+        graph.add_edge(l3, lamp_idx, CompileLink::default(0));
+
+        assert!(try_abstract_cone(&mut graph));
+        let luts: Vec<_> = graph
+            .all_node_weights()
+            .filter_map(|node| match &node.ty {
+                NodeType::AnalogLut2 { table, delay, .. } => Some((table.clone(), *delay)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(luts.len(), 1);
+        assert_eq!(luts[0].1, 3);
+        assert_eq!(AnalogFormula::fit(&luts[0].0), Some(AnalogFormula::AddCap));
     }
 
     #[test]

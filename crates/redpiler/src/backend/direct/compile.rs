@@ -157,7 +157,7 @@ fn compile_node(
         CNodeType::Wire => NodeType::Wire,
         CNodeType::Constant => NodeType::Constant,
         CNodeType::NoteBlock { instrument, note } => {
-            let noteblock_id = noteblock_info.len().try_into().unwrap();
+            let noteblock_id = noteblock_info.len() as u32;
             noteblock_info.push(NoteBlockInfo {
                 positions: node.block.iter().copied().map(|(pos, _)| pos).collect(),
                 instrument: *instrument,

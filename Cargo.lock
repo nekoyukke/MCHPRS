@@ -1414,6 +1414,7 @@ name = "mchprs_schematic"
 version = "0.6.0-dev"
 dependencies = [
  "anyhow",
+ "flate2",
  "hematite-nbt",
  "itertools",
  "mchprs_blocks",

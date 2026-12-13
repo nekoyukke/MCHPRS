@@ -243,10 +243,16 @@ pub(super) fn execute_paste(ctx: CommandExecuteContext<'_>) {
             // Merge over any types already on the plot (later
             // definitions win), so pasting does not silently drop
             // definitions other parts of the plot still use.
-            ctx.plot.redpiler_types = Some(match &ctx.plot.redpiler_types {
+            // Cap the merged definitions at the same 64 KiB the
+            // loader accepts, so repeated pastes cannot grow the
+            // plot save without bound.
+            let merged = match &ctx.plot.redpiler_types {
                 Some(existing) => format!("{existing}\n{types}"),
                 None => types.clone(),
-            });
+            };
+            if merged.len() <= 64 * 1024 {
+                ctx.plot.redpiler_types = Some(merged);
+            }
         }
         paste_clipboard(ctx.plot, cb, pos, ctx.has_flag('a'));
         if ctx.has_flag('u') {
