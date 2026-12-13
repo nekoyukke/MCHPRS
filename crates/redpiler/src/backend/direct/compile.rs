@@ -183,24 +183,51 @@ fn compile_node(
             group,
             write_offset,
             transform,
+            write_mode,
+            write_pulse_extends,
+            read_normal_priority,
+            invert_period,
         } => {
-            // Ports of one ring share one group state.
-            let group_index = match lut_states.loop_group_ids.iter().position(|id| id == group) {
-                Some(index) => index,
-                None => {
-                    lut_states.loop_group_ids.push(*group);
-                    lut_states
-                        .loop_groups
-                        .push(super::node::LoopGroupState::new(slots.clone(), *transform));
-                    lut_states.loop_groups.len() - 1
-                }
-            };
+            // Ports of one ring share one group state. A group id
+            // collision with different slots/transform (hand-written
+            // RIL, pass re-runs) gets its own state instead of
+            // silently sharing the wrong tape.
+            let group_index =
+                match lut_states
+                    .loop_group_ids
+                    .iter()
+                    .enumerate()
+                    .position(|(index, id)| {
+                        id == group
+                            && lut_states.loop_groups[index].matches(
+                                slots,
+                                *transform,
+                                *invert_period,
+                            )
+                    }) {
+                    Some(index) => index,
+                    None => {
+                        lut_states.loop_group_ids.push(*group);
+                        lut_states
+                            .loop_groups
+                            .push(super::node::LoopGroupState::new(
+                                slots.clone(),
+                                *transform,
+                                *invert_period,
+                            ));
+                        lut_states.loop_groups.len() - 1
+                    }
+                };
             let loop_id = lut_states.loops.len();
             lut_states.loops.push(LoopState::new(
                 group_index,
                 *offset,
                 *write_offset,
+                *write_mode,
+                *write_pulse_extends,
                 nodes_map[&node_idx],
+                // Bit 30 of the group id marks comparator rings.
+                group & 0x4000_0000 != 0 || *read_normal_priority,
             ));
             NodeType::LoopMemory {
                 loop_id: loop_id.try_into().expect("too many loop memory nodes"),
@@ -269,13 +296,60 @@ pub fn compile(
     backend.nodes = Nodes::new(nodes);
 
     // Loop memory read ports wake at their next run boundary.
-    for loop_state in &backend.lut_states.loops {
+    for loop_id in 0..backend.lut_states.loops.len() {
+        let loop_state = &backend.lut_states.loops[loop_id];
         let group = &backend.lut_states.loop_groups[loop_state.group];
-        if let Some((delay, priority)) = loop_state.next_wakeup(group, 0) {
-            let node_id = backend.nodes.get(loop_state.node_index);
+        if let Some((delay, priority)) = loop_state.next_wakeup(group, 0)
+            && backend.lut_states.loops[loop_id].claim_wakeup(delay as u32)
+        {
+            let node_id = backend
+                .nodes
+                .get(backend.lut_states.loops[loop_id].node_index);
             backend.scheduler.schedule_tick(node_id, delay, priority);
             backend.nodes[node_id].pending_tick = true;
         }
+    }
+    // A write input already held at compile time takes effect next
+    // tick and keeps writing while held. Analog ports write every
+    // tick, including a held 0.
+    let held_writes: Vec<(usize, usize, usize, crate::compile_graph::LoopWriteMode, u8)> = backend
+        .lut_states
+        .loops
+        .iter()
+        .enumerate()
+        .filter(|(_, state)| state.is_write())
+        .filter_map(|(loop_id, state)| {
+            let node_id = backend.nodes.get(state.node_index);
+            let (default, side) = super::get_all_input(&backend.nodes[node_id]);
+            let input = default.max(side);
+            (input > 0 || state.write_mode == crate::compile_graph::LoopWriteMode::Analog).then(
+                || {
+                    (
+                        loop_id,
+                        state.group,
+                        state.write_offset.unwrap(),
+                        state.write_mode,
+                        input,
+                    )
+                },
+            )
+        })
+        .collect();
+    for (loop_id, group_index, write_offset, write_mode, input) in held_writes {
+        backend.lut_states.loops[loop_id].note_write_input(0, input);
+        backend.lut_states.loop_groups[group_index].write(
+            loop_id,
+            write_offset,
+            0,
+            write_mode,
+            input,
+        );
+        let node_index = backend.lut_states.loops[loop_id].node_index;
+        let node_id = backend.nodes.get(node_index);
+        backend
+            .scheduler
+            .schedule_tick(node_id, 1, mchprs_world::TickPriority::Higher);
+        backend.nodes[node_id].pending_tick = true;
     }
 
     // Create a mapping from block pos to backend NodeId

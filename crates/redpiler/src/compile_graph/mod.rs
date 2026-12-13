@@ -101,7 +101,84 @@ pub enum NodeType {
         group: u32,
         write_offset: Option<u16>,
         transform: [u8; 16],
+        /// How a write port merges its input into the tape cell
+        /// (ignored for read ports).
+        write_mode: LoopWriteMode,
+        /// The replaced element was a repeater: a short write pulse
+        /// is extended when the element is unpowered, and retracted
+        /// when it is powered and pending depower. Comparator/torch
+        /// elements sample at the tick, so a fallen pulse retracts.
+        write_pulse_extends: bool,
+        /// Read port wakes at Normal priority (comparator/torch
+        /// element) instead of Higher/High (repeater element).
+        read_normal_priority: bool,
+        /// Written cells invert every this many ticks (0 = never):
+        /// an inverting (odd-torch) ring's expanded tape, where a
+        /// bit flips once per lap of the physical ring.
+        invert_period: u16,
     },
+}
+
+/// How a loop-memory write port merges its input into the tape
+/// cell arriving at its position next tick.
+///
+/// Same-tick conflicts on one cell resolve by priority, highest
+/// first: `Clear` > `Set` > `Analog` > `Subtract` > `Or`. Within
+/// one mode, contributions merge by maximum (for `Subtract`, the
+/// largest amount). This is order-independent: the result does not
+/// depend on which write port the backend updates first. Reads in
+/// the write generation still see the old value; every mode takes
+/// effect next tick, like the ring element it replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LoopWriteMode {
+    /// `max(cell, input)`: an external input to a ring repeater
+    /// (can power it, not depower it). Input 15 is a set.
+    #[default]
+    Or,
+    /// Force 15 while the input is nonzero (input circuit).
+    Set,
+    /// Force 0 while the input is nonzero (遮断 / erase circuit).
+    Clear,
+    /// Force the exact input strength, including 0, every tick
+    /// (analog write; the port writes continuously).
+    Analog,
+    /// `max(cell - input, 0)`: a comparator subtract side input.
+    /// Input 15 is a clear.
+    Subtract,
+}
+
+impl LoopWriteMode {
+    /// Conflict priority; higher wins.
+    pub fn priority(self) -> u8 {
+        match self {
+            LoopWriteMode::Or => 0,
+            LoopWriteMode::Subtract => 1,
+            LoopWriteMode::Analog => 2,
+            LoopWriteMode::Set => 3,
+            LoopWriteMode::Clear => 4,
+        }
+    }
+
+    pub fn code(self) -> u32 {
+        match self {
+            LoopWriteMode::Or => 0,
+            LoopWriteMode::Set => 1,
+            LoopWriteMode::Clear => 2,
+            LoopWriteMode::Analog => 3,
+            LoopWriteMode::Subtract => 4,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<LoopWriteMode> {
+        Some(match code {
+            0 => LoopWriteMode::Or,
+            1 => LoopWriteMode::Set,
+            2 => LoopWriteMode::Clear,
+            3 => LoopWriteMode::Analog,
+            4 => LoopWriteMode::Subtract,
+            _ => return None,
+        })
+    }
 }
 
 /// One pipeline stage of an `AnalogLut1`: a virtual repeater layer.
@@ -146,7 +223,10 @@ pub enum Lut2Stage {
         contributions_a: [u8; 15],
         contributions_b: [u8; 15],
     },
-    ThresholdBank,
+    /// Threshold bank evaluating the carried first-stage table.
+    /// (The node's `table` is the composed steady-state function;
+    /// this is the function before later stages apply.)
+    ThresholdBank(Box<[u8; 256]>),
     Lut1(Lut1Stage),
 }
 
@@ -182,7 +262,7 @@ impl NodeType {
     pub fn analog_lut2_formula(formula: AnalogFormula) -> NodeType {
         NodeType::AnalogLut2 {
             table: formula.table(),
-            stages: vec![Lut2Stage::ThresholdBank],
+            stages: vec![Lut2Stage::ThresholdBank(formula.table())],
             delay: 1,
             sampled: false,
         }
@@ -192,8 +272,8 @@ impl NodeType {
     /// threshold-bank transient semantics.
     pub fn analog_lut2_table(table: Box<[u8; 256]>) -> NodeType {
         NodeType::AnalogLut2 {
+            stages: vec![Lut2Stage::ThresholdBank(table.clone())],
             table,
-            stages: vec![Lut2Stage::ThresholdBank],
             delay: 1,
             sampled: false,
         }

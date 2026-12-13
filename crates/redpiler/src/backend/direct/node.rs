@@ -401,7 +401,7 @@ impl SampledState {
     }
 }
 
-use crate::compile_graph::{Lut1Stage, Lut2Stage};
+use crate::compile_graph::{LoopWriteMode, Lut1Stage, Lut2Stage};
 
 /// Runtime state of an `AnalogLut1` node: either a pipeline of
 /// virtual repeater layer stages (one per tick of delay; composing
@@ -446,7 +446,11 @@ impl LutState {
         // Seed powered thresholds from the current input, stage by
         // stage, so they match the layers this node replaced.
         let mut stage_input = input_power;
-        for (stage, bank) in &mut state.stages {
+        for index in 0..state.stages.len() {
+            if index > 0 {
+                stage_input = stage_input.saturating_sub(state.stages[index].0.decay);
+            }
+            let (stage, bank) = &mut state.stages[index];
             for (a, contribution) in stage.contributions.iter().enumerate() {
                 if *contribution > 0 && stage_input as usize > a {
                     bank.on_mask |= 1 << a;
@@ -617,6 +621,13 @@ impl Lut2State {
                 }
             }
             scalar_input = state.stage_output(index);
+            if index + 1 < state.stages.len() {
+                let decay = match &state.stages[index + 1].0 {
+                    Lut2Stage::Lut1(stage) => stage.decay,
+                    _ => 0,
+                };
+                scalar_input = scalar_input.saturating_sub(decay);
+            }
         }
         state
     }
@@ -641,8 +652,8 @@ impl Lut2State {
                     contributions_b[(t - 15) as usize] > 0
                 }
             }
-            Lut2Stage::ThresholdBank => true,
-            Lut2Stage::Lut1(stage) => stage.contributions[t as usize] > 0,
+            Lut2Stage::ThresholdBank(_) => true,
+            Lut2Stage::Lut1(stage) => t < 15 && stage.contributions[t as usize] > 0,
         }
     }
 
@@ -680,7 +691,7 @@ impl Lut2State {
                 .max()
                 .unwrap_or(0)
                 .max(*base),
-            Lut2Stage::ThresholdBank => {
+            Lut2Stage::ThresholdBank(first_table) => {
                 let level = |offset: u32| {
                     (0..15u32)
                         .rev()
@@ -688,7 +699,7 @@ impl Lut2State {
                         .map(|level| level as u8 + 1)
                         .unwrap_or(0)
                 };
-                self.eval(level(0), level(15))
+                first_table[level(0) as usize * 16 + level(15) as usize]
             }
             Lut2Stage::Lut1(stage) => stage
                 .contributions
@@ -871,16 +882,57 @@ pub struct Node {
 #[derive(Debug, Clone)]
 pub struct LoopGroupState {
     slots: Box<[u8]>,
+    transform: [u8; 16],
+    invert_period: u16,
     /// Powers of the transform: `transform_powers[k]` is transform^k,
     /// tabulated until it cycles (at most a few dozen tables of 16).
     transform_powers: Vec<[u8; 16]>,
     transform_cycle_start: usize,
-    /// Tape index -> (effective generation, value at that generation).
-    overrides: std::collections::BTreeMap<usize, (u32, u8)>,
+    /// Tape index -> write override for one effective generation.
+    overrides: std::collections::BTreeMap<usize, LoopOverride>,
+}
+
+/// Writes landing on one tape cell at one effective generation.
+/// Each writer port contributes (mode, input strength); the cell
+/// value resolves by mode priority (Clear > Set > Analog >
+/// Subtract > Or), then maximum within a mode, so the result is
+/// independent of update order. `base` is what the cell would have
+/// been without these writes (for retract); `prev` is the previous
+/// override, for reads before the effective generation.
+#[derive(Debug, Clone)]
+struct LoopOverride {
+    effective_gen: u32,
+    base: u8,
+    prev: Option<(u32, u8)>,
+    /// Writer -> (mode, input, is counterpart-cell contribution).
+    contributions: std::collections::BTreeMap<(usize, bool), (LoopWriteMode, u8, bool)>,
+}
+
+impl LoopOverride {
+    fn value(&self) -> u8 {
+        let mut best: Option<(u8, LoopWriteMode, u8)> = None;
+        for &(mode, input, _) in self.contributions.values() {
+            let priority = mode.priority();
+            match best {
+                Some((best_priority, _, best_input))
+                    if best_priority > priority
+                        || (best_priority == priority && best_input >= input) => {}
+                _ => best = Some((priority, mode, input)),
+            }
+        }
+        match best {
+            None => self.base,
+            Some((_, LoopWriteMode::Or, input)) => self.base.max(input),
+            Some((_, LoopWriteMode::Set, _)) => 15,
+            Some((_, LoopWriteMode::Clear, _)) => 0,
+            Some((_, LoopWriteMode::Analog, input)) => input,
+            Some((_, LoopWriteMode::Subtract, input)) => self.base.saturating_sub(input),
+        }
+    }
 }
 
 impl LoopGroupState {
-    pub fn new(slots: Box<[u8]>, transform: [u8; 16]) -> LoopGroupState {
+    pub fn new(slots: Box<[u8]>, transform: [u8; 16], invert_period: u16) -> LoopGroupState {
         let identity: [u8; 16] = core::array::from_fn(|x| x as u8);
         let mut powers = vec![identity];
         let cycle_start = loop {
@@ -896,9 +948,28 @@ impl LoopGroupState {
         };
         LoopGroupState {
             slots,
+            transform,
+            invert_period,
             transform_powers: powers,
             transform_cycle_start: cycle_start,
             overrides: Default::default(),
+        }
+    }
+
+    pub fn matches(&self, slots: &[u8], transform: [u8; 16], invert_period: u16) -> bool {
+        &*self.slots == slots && self.transform == transform && self.invert_period == invert_period
+    }
+
+    /// A written boolean cell on an inverting ring's expanded tape
+    /// flips once per physical lap.
+    fn flip_written(&self, value: u8, elapsed: u32) -> u8 {
+        if self.invert_period > 0
+            && (elapsed / self.invert_period as u32) % 2 == 1
+            && (value == 0 || value == 15)
+        {
+            15 - value
+        } else {
+            value
         }
     }
 
@@ -924,30 +995,158 @@ impl LoopGroupState {
             return 0;
         }
         let tape = (offset as i64 - tick_gen as i64).rem_euclid(period) as usize;
-        if let Some(&(effective_gen, value)) = self.overrides.get(&tape)
-            && tick_gen >= effective_gen
-        {
-            return self.apply_transform(value, tick_gen - effective_gen);
+        if let Some(over) = self.overrides.get(&tape) {
+            if tick_gen >= over.effective_gen {
+                let elapsed = tick_gen - over.effective_gen;
+                return self.apply_transform(self.flip_written(over.value(), elapsed), elapsed);
+            }
+            // A future write must not hide the cell's current value.
+            if let Some((prev_gen, prev_value)) = over.prev
+                && tick_gen >= prev_gen
+            {
+                let elapsed = tick_gen - prev_gen;
+                return self.apply_transform(self.flip_written(prev_value, elapsed), elapsed);
+            }
         }
         self.apply_transform(self.slots[tape], tick_gen)
     }
 
-    /// Write `value` into the cell arriving at ring position `offset`
-    /// next tick. The cell keeps the stronger of its rotating value
-    /// and the written value (a repeater ring write is an OR: an
-    /// external input can power the ring repeater but not depower it).
-    /// Returns the tape index written.
-    pub fn write(&mut self, offset: usize, tick_gen: u32, value: u8) -> usize {
+    /// Record writer `writer`'s contribution to the cell arriving
+    /// at ring position `offset` next tick. Re-recording from the
+    /// same writer in the same generation replaces its contribution
+    /// (the input changed again before the tick; the ring element
+    /// samples at the tick). Returns the tape index written.
+    pub fn write(
+        &mut self,
+        writer: usize,
+        offset: usize,
+        tick_gen: u32,
+        mode: LoopWriteMode,
+        value: u8,
+    ) -> usize {
+        let tape = self.write_inner(writer, offset, tick_gen, mode, value, false);
+        // On an inverting ring's expanded tape, the same physical
+        // bit reappears one lap later as the counterpart cell
+        // (tape + period) with inverted value. A write now must
+        // supersede whatever that counterpart cell held, or the
+        // bit would resurrect uninverted a lap later.
+        let forced = match mode {
+            LoopWriteMode::Set => 15,
+            LoopWriteMode::Clear => 0,
+            _ => value,
+        };
+        if self.invert_period > 0 && (forced == 0 || forced == 15) {
+            let period = self.invert_period as u32;
+            self.write_inner(
+                writer,
+                offset,
+                tick_gen.wrapping_add(period),
+                LoopWriteMode::Analog,
+                15 - forced,
+                true,
+            );
+        }
+        tape
+    }
+
+    fn write_inner(
+        &mut self,
+        writer: usize,
+        offset: usize,
+        tick_gen: u32,
+        mode: LoopWriteMode,
+        value: u8,
+        counterpart: bool,
+    ) -> usize {
         let period = self.slots.len() as i64;
         if period == 0 {
             return 0;
         }
+        let value = value.min(15);
         let effective_gen = tick_gen.wrapping_add(1);
         let tape = (offset as i64 - effective_gen as i64).rem_euclid(period) as usize;
-        let rotating = self.output_at(offset, effective_gen);
-        let merged = rotating.max(value);
-        self.overrides.insert(tape, (effective_gen, merged));
+        let existing = self.overrides.get(&tape);
+        if let Some(over) = existing
+            && over.effective_gen == effective_gen
+        {
+            self.overrides
+                .get_mut(&tape)
+                .unwrap()
+                .contributions
+                .insert((writer, counterpart), (mode, value, counterpart));
+            return tape;
+        }
+        let base = self.output_at(offset, effective_gen);
+        let prev = match existing {
+            Some(over) if over.effective_gen <= tick_gen => {
+                Some((over.effective_gen, over.value()))
+            }
+            Some(over) => over.prev,
+            None => None,
+        };
+        let mut contributions = std::collections::BTreeMap::new();
+        contributions.insert((writer, counterpart), (mode, value, counterpart));
+        self.overrides.insert(
+            tape,
+            LoopOverride {
+                effective_gen,
+                base,
+                prev,
+                contributions,
+            },
+        );
         tape
+    }
+
+    /// Retract writer `writer`'s contribution recorded at
+    /// generation `tick_gen` (effective `tick_gen + 1`) at ring
+    /// position `offset`, if present. Used when a write input falls
+    /// before the effective tick while the ring repeater is powered:
+    /// the original repeater, pending depower, samples the fallen
+    /// input and depowers, so the provisional write must not inject
+    /// a bit. (If the repeater was unpowered, the pulse is extended
+    /// and the write stands; the caller decides.) Other writers'
+    /// contributions to the same cell are untouched.
+    pub fn retract_write(&mut self, writer: usize, offset: usize, tick_gen: u32) {
+        let period = self.slots.len() as i64;
+        if period == 0 {
+            return;
+        }
+        let effective_gen = tick_gen.wrapping_add(1);
+        let tape = (offset as i64 - effective_gen as i64).rem_euclid(period) as usize;
+        let had_primary = match self.overrides.get_mut(&tape) {
+            Some(over)
+                if over.effective_gen == effective_gen
+                    && over.contributions.contains_key(&(writer, false)) =>
+            {
+                over.contributions.remove(&(writer, false));
+                true
+            }
+            _ => false,
+        };
+        // Also retract the counterpart-cell contribution a lap
+        // out, but only if this writer actually made the primary
+        // write: the counterpart cell may hold a contribution from
+        // a write one lap earlier, which must stand.
+        if had_primary && self.invert_period > 0 {
+            let period = self.slots.len() as i64;
+            let counterpart_gen = effective_gen.wrapping_add(self.invert_period as u32);
+            let counterpart_tape =
+                (offset as i64 - counterpart_gen as i64).rem_euclid(period) as usize;
+            if let Some(over) = self.overrides.get_mut(&counterpart_tape)
+                && over.effective_gen == counterpart_gen
+                && over.contributions.contains_key(&(writer, true))
+            {
+                over.contributions.remove(&(writer, true));
+            }
+        }
+    }
+
+    /// Value at ring position `offset` at generation `tick_gen`
+    /// ignoring a provisional write effective at `tick_gen + 1` is
+    /// not needed; this is the plain current value.
+    pub fn value_at(&self, offset: usize, tick_gen: u32) -> u8 {
+        self.output_at(offset, tick_gen)
     }
 
     /// Run-length encoding of the current tape as seen at generation
@@ -969,18 +1168,27 @@ impl LoopGroupState {
 
 /// Runtime state of a `LoopMemory` port. Read ports compute their
 /// output lazily from the shared group state and only wake at run
-/// boundaries. Write ports latch a nonzero input during a tick
-/// interval (short pulses still write, like the ring repeater would
-/// power) and apply the write at their tick, effective next tick.
+/// boundaries. A nonzero write-port input is recorded on the tape
+/// immediately (short pulses still write, like the ring repeater
+/// would power), effective next tick.
 #[derive(Debug, Clone)]
 pub struct LoopState {
     pub group: usize,
     pub offset: usize,
     pub write_offset: Option<usize>,
+    pub write_mode: LoopWriteMode,
+    pub write_pulse_extends: bool,
     /// Index of the backend node, for initial scheduling at compile time.
     pub node_index: usize,
-    write_latched: bool,
-    write_scheduled: bool,
+    /// Last generation a write was recorded for (dedupe per interval).
+    last_write_gen: Option<u32>,
+    last_write_value: Option<u8>,
+    /// Comparator rings tick at Normal priority, repeater rings at
+    /// Higher (depower) / High (power).
+    pub comparator: bool,
+    /// Generation of the pending read-port wakeup, if any. Prevents
+    /// wakeup chains from multiplying on every write.
+    wakeup_gen: Option<u32>,
 }
 
 impl LoopState {
@@ -988,15 +1196,22 @@ impl LoopState {
         group: usize,
         offset: u16,
         write_offset: Option<u16>,
+        write_mode: LoopWriteMode,
+        write_pulse_extends: bool,
         node_index: usize,
+        comparator: bool,
     ) -> LoopState {
         LoopState {
             group,
             offset: offset as usize,
             write_offset: write_offset.map(|offset| offset as usize),
+            write_mode,
+            write_pulse_extends,
             node_index,
-            write_latched: false,
-            write_scheduled: false,
+            last_write_gen: None,
+            last_write_value: None,
+            comparator,
+            wakeup_gen: None,
         }
     }
 
@@ -1004,24 +1219,49 @@ impl LoopState {
         self.write_offset.is_some()
     }
 
-    /// Register a write-port input. Returns true if a tick entry is
-    /// needed (first latched write of this interval).
-    pub fn note_write_input(&mut self, input_power: u8) -> bool {
-        if input_power == 0 || self.write_scheduled {
-            if input_power > 0 {
-                self.write_latched = true;
-            }
+    /// Register a write noticed at `tick_gen`. Returns true the
+    /// first time per generation, so the tape write and reader
+    /// wakeups happen once per interval.
+    pub fn note_write_input(&mut self, tick_gen: u32, value: u8) -> bool {
+        if !self.is_write()
+            || (self.last_write_gen == Some(tick_gen) && self.last_write_value == Some(value))
+        {
             return false;
         }
-        self.write_latched = true;
-        self.write_scheduled = true;
+        self.last_write_gen = Some(tick_gen);
+        self.last_write_value = Some(value);
         true
     }
 
-    /// Take the latched write at tick time.
-    pub fn take_write(&mut self) -> bool {
-        self.write_scheduled = false;
-        std::mem::take(&mut self.write_latched)
+    /// Forget the write recorded at `tick_gen` (it was retracted),
+    /// so a later rise in the same interval records again.
+    pub fn clear_write_input(&mut self, tick_gen: u32) {
+        if self.last_write_gen == Some(tick_gen) {
+            self.last_write_gen = None;
+            self.last_write_value = None;
+        }
+    }
+
+    pub fn last_write_gen(&self) -> Option<u32> {
+        self.last_write_gen
+    }
+
+    /// Claim a read-port wakeup at generation `gen`. Returns false
+    /// if a wakeup at or before `gen` is already pending.
+    pub fn claim_wakeup(&mut self, wakeup_gen: u32) -> bool {
+        match self.wakeup_gen {
+            Some(existing) if existing <= wakeup_gen => false,
+            _ => {
+                self.wakeup_gen = Some(wakeup_gen);
+                true
+            }
+        }
+    }
+
+    pub fn clear_wakeup(&mut self, wakeup_gen: u32) {
+        if self.wakeup_gen == Some(wakeup_gen) {
+            self.wakeup_gen = None;
+        }
     }
 
     /// Delay and priority of the next read-port wakeup: the next run
@@ -1045,7 +1285,9 @@ impl LoopState {
         for delay in 1..=scan {
             let output = group.output_at(self.offset, tick_gen.wrapping_add(delay as u32));
             if output != current {
-                let priority = if output < current {
+                let priority = if self.comparator {
+                    TickPriority::Normal
+                } else if output < current {
                     TickPriority::Higher
                 } else {
                     TickPriority::High
@@ -1057,7 +1299,14 @@ impl LoopState {
         // output may still change later; wake periodically to recheck
         // if the transform is not identity on the current value.
         if group.apply_transform(current, 1) != current {
-            return Some((15, TickPriority::High));
+            return Some((
+                15,
+                if self.comparator {
+                    TickPriority::Normal
+                } else {
+                    TickPriority::High
+                },
+            ));
         }
         None
     }

@@ -137,12 +137,13 @@ pub(super) fn execute_copy(ctx: CommandExecuteContext<'_>) {
     let start_time = Instant::now();
 
     let origin = ctx.player.pos.block_pos();
-    let clipboard = create_clipboard(
+    let mut clipboard = create_clipboard(
         ctx.plot,
         origin,
         ctx.player.first_position.unwrap(),
         ctx.player.second_position.unwrap(),
     );
+    clipboard.redpiler_types = ctx.plot.redpiler_types.clone();
     ctx.player.worldedit_clipboard = Some(clipboard);
 
     ctx.player.send_worldedit_message(&format!(
@@ -160,7 +161,8 @@ pub(super) fn execute_cut(ctx: CommandExecuteContext<'_>) {
     capture_undo(ctx.plot, ctx.player, first_pos, second_pos);
 
     let origin = ctx.player.pos.block_pos();
-    let clipboard = create_clipboard(ctx.plot, origin, first_pos, second_pos);
+    let mut clipboard = create_clipboard(ctx.plot, origin, first_pos, second_pos);
+    clipboard.redpiler_types = ctx.plot.redpiler_types.clone();
     ctx.player.worldedit_clipboard = Some(clipboard);
     clear_area(ctx.plot, first_pos, second_pos);
 

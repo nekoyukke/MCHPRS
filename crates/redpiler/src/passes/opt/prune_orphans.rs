@@ -3,7 +3,7 @@
 //! This pass removes any nodes in the graph that aren't transitively connected to an output
 //! redstone component by using Depth-First-Search.
 
-use crate::compile_graph::{CompileGraph, Direction};
+use crate::compile_graph::{CompileGraph, Direction, NodeType};
 use crate::passes::{AnalysisInfos, Pass};
 use crate::{CompilerInput, CompilerOptions};
 use itertools::Itertools;
@@ -33,6 +33,19 @@ impl<W: World> Pass<W> for PruneOrphans {
         }
 
         while let Some(idx) = worklist.pop() {
+            // Loop memory ports of one ring are connected through
+            // shared tape state, not graph edges: reaching a read
+            // port must keep its write ports (and their inputs).
+            if let NodeType::LoopMemory { group, .. } = graph[idx].ty {
+                for other in graph.node_indices().collect::<Vec<_>>() {
+                    if matches!(graph[other].ty, NodeType::LoopMemory { group: g, .. } if g == group)
+                        && !visited[other.index()]
+                    {
+                        visited[other.index()] = true;
+                        worklist.push(other);
+                    }
+                }
+            }
             for incoming in graph.neighbors(idx, Direction::Incoming) {
                 if !visited[incoming.index()] {
                     visited[incoming.index()] = true;

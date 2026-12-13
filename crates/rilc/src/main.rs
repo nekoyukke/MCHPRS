@@ -65,7 +65,7 @@ enum Command {
 fn load_world(
     ril_file_path: &Path,
     schem_path: &Option<String>,
-) -> Option<(TestWorld, (BlockPos, BlockPos))> {
+) -> Option<(TestWorld, (BlockPos, BlockPos), Option<String>)> {
     Some(if let Some(schem_path) = schem_path {
         let schem_path = ril_file_path.parent().unwrap().join(schem_path);
         let Ok(schematic) = load_schematic(&schem_path) else {
@@ -77,6 +77,7 @@ fn load_world(
         let z_size = schematic.size_z.div_ceil(16) as i32;
         let mut world = TestWorld::new(x_size, y_size, z_size);
         paste_clipboard(&mut world, &schematic, BlockPos::zero(), true);
+        let redpiler_types = schematic.redpiler_types.clone();
 
         let bounds = (
             BlockPos::zero(),
@@ -87,11 +88,12 @@ fn load_world(
             ),
         );
 
-        (world, bounds)
+        (world, bounds, redpiler_types)
     } else {
         (
             TestWorld::new(1, 1, 1),
             (BlockPos::zero(), BlockPos::zero()),
+            None,
         )
     })
 }

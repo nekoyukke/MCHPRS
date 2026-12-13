@@ -10,11 +10,22 @@
 //!
 //! Repeater rings may have external write inputs: a ring repeater fed
 //! by outside sources in addition to its predecessor becomes a write
-//! port. A write latches during a tick interval (short pulses still
-//! write, like the repeater would power) and takes effect next tick
-//! on the tape cell arriving at that position, merging by maximum
-//! (an external input can power the ring repeater, not depower it).
-//! Reads in the write tick itself still see the old value.
+//! port. A write noticed during a tick interval takes effect next
+//! tick on the tape cell arriving at that position, merging by
+//! maximum (an external input can power the ring repeater, not
+//! depower it); a held input writes every tick. A pulse that falls
+//! before the effective tick while the repeater is powered is
+//! retracted, matching the pending-depower sample.
+//!
+//! Mixed repeater/torch rings with an odd number of torches invert
+//! once per lap, so the pattern period doubles. They fold by a
+//! gauge transform: with `c[i]` the parity of torches in `(0, i]`,
+//! the expanded tape `E[k] = slots[k] ^ c[k]`, `E[k+P] = !E[k]`
+//! rotates as a plain repeater ring, and a tap at position `i`
+//! reads offset `i + P*c[i]`. External inputs to a repeater are
+//! Set writes; external inputs to a torch force it off, i.e. Clear
+//! writes. Even torch counts do not fold (the gauge needs the
+//! per-lap inversion).
 //!
 //! Comparator rings transform values every lap. When every comparator
 //! has the same function `h` (same mode, side strength, far input,
@@ -32,8 +43,8 @@
 //! strictly reduce the node count.
 
 use crate::compile_graph::{
-    Annotations, CompileGraph, CompileLink, CompileNode, Direction, LinkType, NodeIdx, NodeState,
-    NodeType,
+    Annotations, CompileGraph, CompileLink, CompileNode, Direction, LinkType, LoopWriteMode,
+    NodeIdx, NodeState, NodeType,
 };
 use crate::passes::{AnalysisInfos, Pass};
 use crate::{CompilerInput, CompilerOptions};
@@ -53,7 +64,11 @@ impl<W: World> Pass<W> for LoopMemory {
         _: &mut AnalysisInfos,
     ) {
         let mut total = 0;
-        while try_fold_ring(graph) || try_fold_comparator_ring(graph) {
+        // Rings that fail validation are excluded and the search
+        // continues, so one malformed ring does not block others.
+        let mut excluded: Vec<Vec<NodeIdx>> = Vec::new();
+        while try_fold_ring(graph, &mut excluded) || try_fold_comparator_ring(graph, &mut excluded)
+        {
             total += 1;
         }
         trace!("LoopMemory folded {} rings", total);
@@ -82,13 +97,25 @@ fn is_ring_repeater(graph: &CompileGraph, idx: NodeIdx) -> bool {
         && node.state.output_strength == if node.state.powered { 15 } else { 0 }
 }
 
+fn is_ring_torch(graph: &CompileGraph, idx: NodeIdx) -> bool {
+    let node = &graph[idx];
+    node.ty == NodeType::Torch
+        && !node.is_input
+        && !node.is_output
+        && node.state.output_strength == if node.state.powered { 15 } else { 0 }
+}
+
+fn is_ring_element(graph: &CompileGraph, idx: NodeIdx) -> bool {
+    is_ring_repeater(graph, idx) || is_ring_torch(graph, idx)
+}
+
 /// The unique ring successor of a repeater: its only outgoing
 /// neighbour that is also a ring repeater candidate. Incoming edges
 /// are validated by the caller once the ring is known (one
 /// predecessor link plus optional external write links, no side
 /// inputs).
 fn ring_successor(graph: &CompileGraph, idx: NodeIdx) -> Option<NodeIdx> {
-    if !is_ring_repeater(graph, idx) {
+    if !is_ring_element(graph, idx) {
         return None;
     }
     if graph
@@ -99,7 +126,7 @@ fn ring_successor(graph: &CompileGraph, idx: NodeIdx) -> Option<NodeIdx> {
     }
     let mut successor = None;
     for edge in graph.edges(idx, Direction::Outgoing) {
-        if is_ring_repeater(graph, edge.target()) {
+        if is_ring_element(graph, edge.target()) {
             if successor.is_some() {
                 return None;
             }
@@ -113,6 +140,7 @@ fn ring_successor(graph: &CompileGraph, idx: NodeIdx) -> Option<NodeIdx> {
 fn find_cycle(
     graph: &CompileGraph,
     successor: impl Fn(&CompileGraph, NodeIdx) -> Option<NodeIdx>,
+    excluded: &[Vec<NodeIdx>],
 ) -> Option<Vec<NodeIdx>> {
     let mut visited: FxHashSet<NodeIdx> = FxHashSet::default();
     for start in graph.node_indices().collect::<Vec<_>>() {
@@ -139,6 +167,9 @@ fn find_cycle(
         visited.extend(path);
         if let Some(ring) = ring
             && ring.len() >= 3
+            && !excluded
+                .iter()
+                .any(|bad| bad.len() == ring.len() && bad.iter().all(|idx| ring.contains(idx)))
         {
             return Some(ring);
         }
@@ -150,14 +181,18 @@ struct Tap {
     offset: usize,
     target: NodeIdx,
     link: CompileLink,
+    normal_priority: bool,
 }
 
 struct Write {
     offset: usize,
     inputs: Vec<(NodeIdx, CompileLink)>,
+    mode: LoopWriteMode,
+    pulse_extends: bool,
 }
 
 /// Replace a validated ring by read/write ports sharing one group.
+#[allow(clippy::too_many_arguments)]
 fn emit_ports(
     graph: &mut CompileGraph,
     ring: &[NodeIdx],
@@ -165,11 +200,17 @@ fn emit_ports(
     transform: [u8; 16],
     taps: Vec<Tap>,
     writes: Vec<Write>,
+    comparator: bool,
+    invert_period: u16,
 ) -> bool {
-    if taps.is_empty() || taps.len() + writes.len() >= ring.len() {
+    // Offsets are u16 in the port type; larger rings stay unfolded.
+    if taps.is_empty() || taps.len() + writes.len() >= ring.len() || ring.len() > u16::MAX as usize
+    {
         return false;
     }
-    let group = ring[0].index() as u32 | 0x8000_0000;
+    // Bit 31 marks pass-generated groups; bit 30 marks comparator
+    // rings (their tick priority is Normal, unlike repeaters).
+    let group = ring[0].index() as u32 | 0x8000_0000 | if comparator { 0x4000_0000 } else { 0 };
     for tap in taps {
         let initial_output = slots[tap.offset];
         let read_port = graph.add_node(CompileNode {
@@ -179,6 +220,10 @@ fn emit_ports(
                 group,
                 write_offset: None,
                 transform,
+                write_mode: Default::default(),
+                write_pulse_extends: false,
+                read_normal_priority: tap.normal_priority,
+                invert_period,
             },
             block: Default::default(),
             name: None,
@@ -198,6 +243,10 @@ fn emit_ports(
                 group,
                 write_offset: Some(write.offset as u16),
                 transform,
+                write_mode: write.mode,
+                write_pulse_extends: write.pulse_extends,
+                read_normal_priority: false,
+                invert_period,
             },
             block: Default::default(),
             name: None,
@@ -233,6 +282,7 @@ fn collect_taps(graph: &CompileGraph, ring: &[NodeIdx]) -> Option<Vec<Tap>> {
                 offset,
                 target,
                 link: *edge.weight(),
+                normal_priority: is_ring_torch(graph, idx),
             });
         }
     }
@@ -240,16 +290,50 @@ fn collect_taps(graph: &CompileGraph, ring: &[NodeIdx]) -> Option<Vec<Tap>> {
 }
 
 /// Find and fold one repeater ring (with optional write ports).
-fn try_fold_ring(graph: &mut CompileGraph) -> bool {
-    let Some(ring) = find_cycle(graph, ring_successor) else {
-        return false;
-    };
+fn try_fold_ring(graph: &mut CompileGraph, excluded: &mut Vec<Vec<NodeIdx>>) -> bool {
+    loop {
+        let Some(ring) = find_cycle(graph, ring_successor, excluded) else {
+            return false;
+        };
+        if try_fold_ring_inner(graph, &ring) {
+            return true;
+        }
+        excluded.push(ring);
+    }
+}
+
+fn try_fold_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) -> bool {
+    let ring = ring.to_vec();
+    let ring = &ring;
     let period = ring.len();
     let in_ring: FxHashSet<NodeIdx> = ring.iter().copied().collect();
-    let Some(taps) = collect_taps(graph, &ring) else {
+    let torches: Vec<bool> = ring.iter().map(|idx| is_ring_torch(graph, *idx)).collect();
+    let torch_count = torches.iter().filter(|torch| **torch).count();
+    // An even, nonzero torch count has no gauge transform (see the
+    // module docs); leave those rings unfolded.
+    if torch_count % 2 == 0 && torch_count > 0 {
+        return false;
+    }
+    let inverting = torch_count > 0;
+    // Gauge parity c[i] = parity of torches in (0, i].
+    let gauge: Vec<usize> = (0..period)
+        .map(|i| torches[1..=i].iter().filter(|torch| **torch).count() % 2)
+        .collect();
+    let tape_offset = |offset: usize| {
+        if inverting {
+            offset + period * gauge[offset]
+        } else {
+            offset
+        }
+    };
+    let Some(mut taps) = collect_taps(graph, ring) else {
         return false;
     };
+    for tap in &mut taps {
+        tap.offset = tape_offset(tap.offset);
+    }
     let mut writes: Vec<Write> = Vec::new();
+    let mut mismatches = 0usize;
     for (offset, &idx) in ring.iter().enumerate() {
         let predecessor = ring[(offset + period - 1) % period];
         let mut predecessor_links = 0;
@@ -258,6 +342,9 @@ fn try_fold_ring(graph: &mut CompileGraph) -> bool {
         for edge in graph.edges(idx, Direction::Incoming) {
             let source = edge.source();
             if source == predecessor {
+                if edge.weight().ss >= 15 {
+                    return false; // predecessor can never power this element
+                }
                 predecessor_links += 1;
             } else if in_ring.contains(&source) {
                 return false;
@@ -273,36 +360,91 @@ fn try_fold_ring(graph: &mut CompileGraph) -> bool {
         if predecessor_links == 0 {
             return false;
         }
-        // Rotation consistency: next tick this repeater is powered
-        // iff its predecessor is powered or a write input is powered.
-        let expected = graph[predecessor].state.powered || write_powered;
+        // Rotation consistency: next tick this element is powered
+        // iff (predecessor or a write input is powered), inverted
+        // for a torch.
+        let input_powered = graph[predecessor].state.powered || write_powered;
+        let expected = if torches[offset] {
+            !input_powered
+        } else {
+            input_powered
+        };
         let node = &graph[idx];
-        if node.state.powered != expected && !node.state.pending_tick {
-            return false;
-        }
-        if node.state.pending_tick && !node.state.powered && !expected {
-            // A pending tick would power it out of rotation
-            // (pulse extension with nothing to extend).
-            return false;
+        if inverting {
+            // Repeaters tick at Higher/High, torches at Normal, so
+            // elements sample predecessors that may already have
+            // ticked: the synchronous model is only exact with at
+            // most one element out of rotation (as for comparator
+            // rings), and pending ticks must match mismatches.
+            if node.state.powered != expected {
+                mismatches += 1;
+                if mismatches > 1 || !node.state.pending_tick {
+                    return false;
+                }
+            }
+            if node.state.pending_tick && node.state.powered == expected {
+                return false;
+            }
+        } else {
+            if node.state.powered != expected && !node.state.pending_tick {
+                return false;
+            }
+            if node.state.pending_tick && !node.state.powered && !expected {
+                // A pending tick would power it out of rotation
+                // (pulse extension with nothing to extend).
+                return false;
+            }
         }
         if !write_inputs.is_empty() {
+            if inverting {
+                // Writes create multiple out-of-rotation elements;
+                // repeater (Higher/High) and torch (Normal) ticks
+                // then sample already-updated predecessors and the
+                // synchronous gauge model diverges. Leave inverting
+                // rings with external inputs unfolded.
+                return false;
+            }
             writes.push(Write {
-                offset,
+                offset: tape_offset(offset),
                 inputs: write_inputs,
+                // External input to a ring repeater forces 15
+                // (Set, short pulses extended); external input to
+                // a torch forces it off (Clear, sampled at tick).
+                mode: if torches[offset] {
+                    LoopWriteMode::Clear
+                } else {
+                    LoopWriteMode::Set
+                },
+                pulse_extends: !torches[offset],
             });
         }
     }
-    let slots: Box<[u8]> = ring
-        .iter()
-        .map(|idx| if graph[*idx].state.powered { 15 } else { 0 })
-        .collect();
+    let slots: Box<[u8]> = if inverting {
+        // Expanded tape E[k] = slots[k] ^ c[k], E[k+P] = !E[k]:
+        // period doubles because the pattern inverts every lap.
+        let mut expanded = Vec::with_capacity(period * 2);
+        for (offset, idx) in ring.iter().enumerate() {
+            let powered = graph[*idx].state.powered != (gauge[offset] == 1);
+            expanded.push(if powered { 15 } else { 0 });
+        }
+        for k in 0..period {
+            expanded.push(15 - expanded[k]);
+        }
+        expanded.into_boxed_slice()
+    } else {
+        ring.iter()
+            .map(|idx| if graph[*idx].state.powered { 15 } else { 0 })
+            .collect()
+    };
     emit_ports(
         graph,
-        &ring,
+        ring,
         slots,
         core::array::from_fn(|x| x as u8),
         taps,
         writes,
+        false,
+        if inverting { period as u16 } else { 0 },
     )
 }
 
@@ -334,15 +476,30 @@ fn comparator_successor(graph: &CompileGraph, idx: NodeIdx) -> Option<NodeIdx> {
     successor
 }
 
-/// The function one ring comparator applies to its predecessor's
-/// output strength, or `None` if its inputs are not ring-shaped
-/// (exactly one default input from the predecessor, side inputs only
-/// from constants).
-fn comparator_transform(
+/// One ring comparator's transform plus its external write ports.
+struct ComparatorElement {
+    transform: [u8; 16],
+    writes: Vec<Write>,
+    /// Output the element will have next tick given current inputs.
+    expected: u8,
+}
+
+/// Analyze one ring comparator: the function `h` it applies to its
+/// predecessor's output, plus external write ports. External
+/// default inputs are analog Or writes (`max(cell, input)`, only
+/// when the constant side strength and predecessor decay are 0, so
+/// `h` is the identity on the external value too); external side
+/// inputs to a subtract comparator are Subtract writes
+/// (`max(cell - input, 0)`, input 15 is a clear; only with no
+/// constant side input, since side strengths merge by maximum, not
+/// addition). Anything else is not ring-shaped.
+fn comparator_element(
     graph: &CompileGraph,
     idx: NodeIdx,
     predecessor: NodeIdx,
-) -> Option<[u8; 16]> {
+    offset: usize,
+    in_ring: &FxHashSet<NodeIdx>,
+) -> Option<ComparatorElement> {
     let NodeType::Comparator {
         mode, far_input, ..
     } = graph[idx].ty
@@ -351,30 +508,55 @@ fn comparator_transform(
     };
     let mut default_decay: Option<u8> = None;
     let mut side_strength = 0u8;
+    let mut external_default: Vec<(NodeIdx, CompileLink)> = Vec::new();
+    let mut external_side: Vec<(NodeIdx, CompileLink)> = Vec::new();
+    let mut external_default_max = 0u8;
+    let mut external_side_max = 0u8;
     for edge in graph.edges(idx, Direction::Incoming) {
         let source = edge.source();
+        let delivered = graph[source]
+            .state
+            .output_strength
+            .saturating_sub(edge.weight().ss);
         match edge.weight().ty {
             LinkType::Default => {
-                if source != predecessor || default_decay.is_some() {
+                if source == predecessor {
+                    if default_decay.is_some() {
+                        return None;
+                    }
+                    default_decay = Some(edge.weight().ss);
+                } else if in_ring.contains(&source) {
                     return None;
+                } else {
+                    external_default_max = external_default_max.max(delivered);
+                    external_default.push((source, *edge.weight()));
                 }
-                default_decay = Some(edge.weight().ss);
             }
             LinkType::Side => {
-                if graph[source].ty != NodeType::Constant {
+                if graph[source].ty == NodeType::Constant {
+                    side_strength = side_strength.max(delivered);
+                } else if in_ring.contains(&source) {
                     return None;
+                } else {
+                    external_side_max = external_side_max.max(delivered);
+                    external_side.push((source, *edge.weight()));
                 }
-                side_strength = side_strength.max(
-                    graph[source]
-                        .state
-                        .output_strength
-                        .saturating_sub(edge.weight().ss),
-                );
             }
         }
     }
     let decay = default_decay?;
-    Some(core::array::from_fn(|x| {
+    if (!external_default.is_empty() || !external_side.is_empty())
+        && (far_input.is_some() || side_strength > 0)
+    {
+        return None;
+    }
+    if !external_default.is_empty() && (!external_side.is_empty() || decay > 0) {
+        return None;
+    }
+    if !external_side.is_empty() && mode != ComparatorMode::Subtract {
+        return None;
+    }
+    let transform = core::array::from_fn(|x| {
         let mut input = (x as u8).saturating_sub(decay);
         if let Some(far) = far_input
             && input < 15
@@ -391,24 +573,69 @@ fn comparator_transform(
             }
             ComparatorMode::Subtract => input.saturating_sub(side_strength),
         }
-    }))
+    });
+    let predecessor_output = graph[predecessor].state.output_strength;
+    let mut expected = transform[predecessor_output.min(15) as usize];
+    let mut writes = Vec::new();
+    if !external_default.is_empty() {
+        expected = expected.max(external_default_max);
+        writes.push(Write {
+            offset,
+            inputs: external_default,
+            mode: LoopWriteMode::Or,
+            pulse_extends: false,
+        });
+    }
+    if !external_side.is_empty() {
+        expected = expected.saturating_sub(external_side_max);
+        writes.push(Write {
+            offset,
+            inputs: external_side,
+            mode: LoopWriteMode::Subtract,
+            pulse_extends: false,
+        });
+    }
+    Some(ComparatorElement {
+        transform,
+        writes,
+        expected,
+    })
 }
 
 /// Find and fold one comparator ring with a uniform transform.
-fn try_fold_comparator_ring(graph: &mut CompileGraph) -> bool {
-    let Some(ring) = find_cycle(graph, comparator_successor) else {
-        return false;
-    };
-    let period = ring.len();
-    let Some(taps) = collect_taps(graph, &ring) else {
-        return false;
-    };
-    let mut transform: Option<[u8; 16]> = None;
-    for (offset, &idx) in ring.iter().enumerate() {
-        let predecessor = ring[(offset + period - 1) % period];
-        let Some(h) = comparator_transform(graph, idx, predecessor) else {
+fn try_fold_comparator_ring(graph: &mut CompileGraph, excluded: &mut Vec<Vec<NodeIdx>>) -> bool {
+    loop {
+        let Some(ring) = find_cycle(graph, comparator_successor, excluded) else {
             return false;
         };
+        if try_fold_comparator_ring_inner(graph, &ring) {
+            return true;
+        }
+        excluded.push(ring);
+    }
+}
+
+fn try_fold_comparator_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) -> bool {
+    let ring = ring.to_vec();
+    let ring = &ring;
+    let period = ring.len();
+    let Some(mut taps) = collect_taps(graph, ring) else {
+        return false;
+    };
+    for tap in &mut taps {
+        tap.normal_priority = true;
+    }
+    let in_ring: FxHashSet<NodeIdx> = ring.iter().copied().collect();
+    let mut transform: Option<[u8; 16]> = None;
+    let mut writes: Vec<Write> = Vec::new();
+    let mut mismatches = 0usize;
+    for (offset, &idx) in ring.iter().enumerate() {
+        let predecessor = ring[(offset + period - 1) % period];
+        let Some(element) = comparator_element(graph, idx, predecessor, offset, &in_ring) else {
+            return false;
+        };
+        let h = element.transform;
+        writes.extend(element.writes);
         match transform {
             None => transform = Some(h),
             Some(existing) if existing != h => return false,
@@ -417,10 +644,21 @@ fn try_fold_comparator_ring(graph: &mut CompileGraph) -> bool {
         // Rotation consistency: output must already be h(predecessor),
         // or a pending tick must be on its way to making it so. A
         // spurious pending tick is rejected conservatively.
-        let expected = h[graph[predecessor].state.output_strength as usize];
-        let node = &graph[idx];
-        if node.state.output_strength != expected && !node.state.pending_tick {
+        // Comparators tick sequentially at Normal priority, sampling
+        // predecessors that may already have ticked this tick, so the
+        // synchronous-rotation model is only exact when at most one
+        // element is out of rotation (a single wavefront). Two or
+        // more mismatches make the result queue-order dependent.
+        if graph[predecessor].state.output_strength > 15 || graph[idx].state.output_strength > 15 {
             return false;
+        }
+        let expected = element.expected;
+        let node = &graph[idx];
+        if node.state.output_strength != expected {
+            mismatches += 1;
+            if mismatches > 1 || !node.state.pending_tick {
+                return false;
+            }
         }
         if node.state.pending_tick && node.state.output_strength == expected {
             return false;
@@ -430,7 +668,16 @@ fn try_fold_comparator_ring(graph: &mut CompileGraph) -> bool {
         .iter()
         .map(|idx| graph[*idx].state.output_strength)
         .collect();
-    emit_ports(graph, &ring, slots, transform.unwrap(), taps, Vec::new())
+    emit_ports(
+        graph,
+        ring,
+        slots,
+        transform.unwrap(),
+        taps,
+        writes,
+        true,
+        0,
+    )
 }
 
 #[cfg(test)]
@@ -499,7 +746,7 @@ mod tests {
     #[test]
     fn repeater_ring_folds_to_read_port() {
         let (mut graph, _lamp) = ring(&[true, false, false, true]);
-        assert!(try_fold_ring(&mut graph));
+        assert!(try_fold_ring(&mut graph, &mut Vec::new()));
         let loops = loop_ports(&graph);
         assert_eq!(loops.len(), 1);
         assert_eq!(&*loops[0].0, &[15, 0, 0, 15]);
@@ -524,7 +771,7 @@ mod tests {
             .find(|idx| matches!(graph[*idx].ty, NodeType::Repeater { .. }))
             .unwrap();
         graph.add_edge(lever, repeater, CompileLink::default(0));
-        assert!(try_fold_ring(&mut graph));
+        assert!(try_fold_ring(&mut graph, &mut Vec::new()));
         let loops = loop_ports(&graph);
         assert_eq!(loops.len(), 2);
         assert_eq!(loops.iter().filter(|port| port.2.is_some()).count(), 1);
@@ -552,7 +799,7 @@ mod tests {
         for idx in graph.node_indices().collect::<Vec<_>>() {
             graph[idx].state.pending_tick = false;
         }
-        assert!(!try_fold_ring(&mut graph));
+        assert!(!try_fold_ring(&mut graph, &mut Vec::new()));
     }
 
     #[test]
@@ -589,7 +836,7 @@ mod tests {
             graph.add_edge(constant, *comparator, CompileLink::side(0));
         }
         graph.add_edge(comparators[0], lamp, CompileLink::default(0));
-        assert!(try_fold_comparator_ring(&mut graph));
+        assert!(try_fold_comparator_ring(&mut graph, &mut Vec::new()));
         let loops = loop_ports(&graph);
         assert_eq!(loops.len(), 1);
         assert_eq!(&*loops[0].0, &[15, 14, 13, 12]);
@@ -625,6 +872,103 @@ mod tests {
         }
         graph.add_edge(lever, comparators[0], CompileLink::side(0));
         graph.add_edge(comparators[0], lamp, CompileLink::default(0));
-        assert!(!try_fold_comparator_ring(&mut graph));
+        assert!(!try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+    }
+
+    /// Mixed ring R,R,T with pattern 1,1,0 (one mismatch at
+    /// element 0): folds to an expanded tape of twice the period.
+    fn not_ring(torches: &[bool], pattern: &[bool]) -> CompileGraph {
+        let mut graph = CompileGraph::default();
+        let lamp = graph.add_node(node(NodeType::Lamp, NodeState::simple(pattern[0])));
+        let n = pattern.len();
+        let elements: Vec<NodeIdx> = (0..n)
+            .map(|i| {
+                let expected = pattern[(i + n - 1) % n] != torches[i];
+                let mut state = if torches[i] {
+                    NodeState::simple(pattern[i])
+                } else {
+                    NodeState::repeater(pattern[i], false)
+                };
+                state.pending_tick = pattern[i] != expected;
+                graph.add_node(node(
+                    if torches[i] {
+                        NodeType::Torch
+                    } else {
+                        NodeType::Repeater {
+                            delay: 1,
+                            facing_diode: false,
+                        }
+                    },
+                    state,
+                ))
+            })
+            .collect();
+        for i in 0..n {
+            graph.add_edge(elements[i], elements[(i + 1) % n], CompileLink::default(0));
+        }
+        graph.add_edge(elements[0], lamp, CompileLink::default(0));
+        graph
+    }
+
+    #[test]
+    fn not_ring_folds_with_doubled_period() {
+        let mut graph = not_ring(&[false, false, true], &[true, true, false]);
+        assert!(try_fold_ring(&mut graph, &mut Vec::new()));
+        let loops = loop_ports(&graph);
+        assert_eq!(loops.len(), 1);
+        // Gauge c = [0,0,1]: E = [1,1,1, 0,0,0] in strengths.
+        assert_eq!(&*loops[0].0, &[15, 15, 15, 0, 0, 0]);
+        assert_eq!(loops[0].1, 0);
+    }
+
+    #[test]
+    fn even_torch_ring_is_not_folded() {
+        // R,T,R,T pattern 1,0,1,0 is fully consistent but has an
+        // even torch count: no gauge transform, no fold.
+        let mut graph = not_ring(&[false, true, false, true], &[true, false, true, false]);
+        assert!(!try_fold_ring(&mut graph, &mut Vec::new()));
+    }
+
+    #[test]
+    fn comparator_ring_subtract_side_input_folds_to_subtract_write() {
+        // Subtract ring, all 11, external side lever on element 0:
+        // a Subtract write port (clear when the lever delivers 15).
+        let mut graph = CompileGraph::default();
+        let lamp = graph.add_node(node(NodeType::Lamp, NodeState::simple(true)));
+        let lever = graph.add_node(node(NodeType::Lever, NodeState::simple(false)));
+        let comparators: Vec<NodeIdx> = (0..4)
+            .map(|_| {
+                graph.add_node(node(
+                    NodeType::Comparator {
+                        mode: ComparatorMode::Subtract,
+                        far_input: None,
+                        facing_diode: false,
+                    },
+                    NodeState::comparator(true, 11),
+                ))
+            })
+            .collect();
+        for i in 0..4 {
+            graph.add_edge(
+                comparators[i],
+                comparators[(i + 1) % 4],
+                CompileLink::default(0),
+            );
+        }
+        graph.add_edge(lever, comparators[0], CompileLink::side(0));
+        graph.add_edge(comparators[1], lamp, CompileLink::default(0));
+        assert!(try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+        let modes: Vec<LoopWriteMode> = graph
+            .all_node_weights()
+            .filter_map(|node| match &node.ty {
+                NodeType::LoopMemory {
+                    write_offset: Some(_),
+                    write_mode,
+                    ..
+                } => Some(*write_mode),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, vec![LoopWriteMode::Subtract]);
     }
 }

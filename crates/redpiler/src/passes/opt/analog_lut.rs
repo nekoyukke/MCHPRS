@@ -274,6 +274,7 @@ struct Lut1Info {
     target_link: CompileLink,
     table: [u8; 16],
     contributions: [u8; 15],
+    base: u8,
     output_strength: u8,
 }
 
@@ -293,6 +294,7 @@ fn lut1_info(graph: &CompileGraph, idx: NodeIdx) -> Option<Lut1Info> {
     };
     let table = *table;
     let contributions = stage.contributions;
+    let base = stage.base;
     if !node.is_removable() {
         return None;
     }
@@ -314,6 +316,7 @@ fn lut1_info(graph: &CompileGraph, idx: NodeIdx) -> Option<Lut1Info> {
         target_link: *output.weight(),
         table,
         contributions,
+        base,
         output_strength: node.state.output_strength,
     })
 }
@@ -332,6 +335,8 @@ fn try_merge_lut_pair(graph: &mut CompileGraph) -> bool {
                 || first.source == second.source
                 || first.target == first.source
                 || first.target == second.source
+                || first.target == first.idx
+                || first.target == second.idx
             {
                 continue;
             }
@@ -341,8 +346,10 @@ fn try_merge_lut_pair(graph: &mut CompileGraph) -> bool {
             let contributions_b = second
                 .contributions
                 .map(|c| decay(c, second.target_link.ss));
-            let base = decay(first.table[0], first.target_link.ss)
-                .max(decay(second.table[0], second.target_link.ss));
+            let base = decay(first.base.max(first.table[0]), first.target_link.ss).max(decay(
+                second.base.max(second.table[0]),
+                second.target_link.ss,
+            ));
             let mut table = Box::new([0u8; 256]);
             for a in 0..16 {
                 for b in 0..16 {
@@ -419,6 +426,13 @@ fn try_compose_chain(graph: &mut CompileGraph) -> bool {
         let a_idx = input.source();
         let decay = input.weight().ss;
         if a_idx == b_idx || !graph[a_idx].is_removable() {
+            continue;
+        }
+        // Feedback B -> A (or B -> B) would be dropped by composing.
+        if b_outgoing
+            .iter()
+            .any(|(target, _)| *target == a_idx || *target == b_idx)
+        {
             continue;
         }
         // A must feed only B.

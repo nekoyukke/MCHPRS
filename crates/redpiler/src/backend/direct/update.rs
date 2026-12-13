@@ -11,6 +11,7 @@ pub(super) fn update_node(
     lut_states: &mut [LutState],
     lut2_states: &mut [Lut2State],
     lut_loop_states: &mut [super::node::LoopState],
+    loop_groups: &mut [super::node::LoopGroupState],
     tick_gen: u32,
     nodes: &mut Nodes,
     node_id: NodeId,
@@ -125,10 +126,87 @@ pub(super) fn update_node(
             }
         }
         NodeType::LoopMemory { loop_id } => {
-            // Write ports latch a nonzero input for their tick; read
-            // ports are driven by the tick generation, not updates.
-            let (input_power, _) = get_all_input(node);
-            if lut_loop_states[loop_id as usize].note_write_input(input_power) {
+            // A write noticed at generation `tick_gen` (between ticks
+            // or mid-tick) takes effect at generation `tick_gen + 1`,
+            // exactly like the ring element it replaces, so record it
+            // on the tape immediately with that effective generation.
+            // Read ports wake next tick to observe it; read ports are
+            // driven by the tick generation, not updates.
+            let (default_power, side_power) = get_all_input(node);
+            let input_power = default_power.max(side_power);
+            let (is_write, last_write_gen, group_index, write_offset, write_mode, pulse_extends) = {
+                let state = &lut_loop_states[loop_id as usize];
+                (
+                    state.is_write(),
+                    state.last_write_gen(),
+                    state.group,
+                    state.write_offset,
+                    state.write_mode,
+                    state.write_pulse_extends,
+                )
+            };
+            if !is_write {
+                return;
+            }
+            let write_offset = write_offset.unwrap();
+            let analog = write_mode == crate::compile_graph::LoopWriteMode::Analog;
+            let wake_readers = |lut_loop_states: &mut [super::node::LoopState],
+                                loop_groups: &[super::node::LoopGroupState],
+                                nodes: &mut Nodes,
+                                scheduler: &mut TickScheduler| {
+                let readers: Vec<(usize, usize, usize)> = lut_loop_states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, state)| state.group == group_index && !state.is_write())
+                    .map(|(id, state)| (id, state.node_index, state.offset))
+                    .collect();
+                for (reader_id, reader_index, reader_offset) in readers {
+                    if !lut_loop_states[reader_id].claim_wakeup(tick_gen.wrapping_add(1)) {
+                        continue;
+                    }
+                    let reader = nodes.get(reader_index);
+                    let next =
+                        loop_groups[group_index].output_at(reader_offset, tick_gen.wrapping_add(1));
+                    let priority = if next < nodes[reader].output_power {
+                        TickPriority::Higher
+                    } else {
+                        TickPriority::High
+                    };
+                    let node = &mut nodes[reader];
+                    schedule_tick(scheduler, reader, node, 1, priority);
+                }
+            };
+            if input_power == 0 && !analog && last_write_gen == Some(tick_gen) {
+                // Input fell before the provisional write takes
+                // effect. A repeater element that is powered is
+                // pending depower and samples the fallen input:
+                // retract. An unpowered repeater extends the pulse:
+                // the write stands. Comparator/torch elements sample
+                // at the tick, so a fallen pulse always retracts.
+                let powered = loop_groups[group_index].value_at(write_offset, tick_gen) > 0;
+                if !pulse_extends || powered {
+                    loop_groups[group_index].retract_write(
+                        loop_id as usize,
+                        write_offset,
+                        tick_gen,
+                    );
+                    lut_loop_states[loop_id as usize].clear_write_input(tick_gen);
+                    wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
+                }
+            }
+            let active = input_power > 0 || analog;
+            if active && lut_loop_states[loop_id as usize].note_write_input(tick_gen, input_power) {
+                loop_groups[group_index].write(
+                    loop_id as usize,
+                    write_offset,
+                    tick_gen,
+                    write_mode,
+                    input_power,
+                );
+                wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
+                // Wake the write port next tick: if the input is
+                // still held, it must write the next cell too.
+                let node = &mut nodes[node_id];
                 schedule_tick(scheduler, node_id, node, 1, TickPriority::Higher);
             }
         }

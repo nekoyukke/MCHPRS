@@ -39,7 +39,8 @@ pub fn compile(input_path: &Path, output_path: &Option<PathBuf>, options: &Compi
             Global::BackendCircuit(_) => todo!("backend circuit compilation"),
         };
 
-        let Some((world, bounds)) = crate::load_world(input_path, &schem_path) else {
+        let Some((world, bounds, embedded_types)) = crate::load_world(input_path, &schem_path)
+        else {
             process::exit(1);
         };
         let input = CompilerInput {
@@ -48,8 +49,14 @@ pub fn compile(input_path: &Path, output_path: &Option<PathBuf>, options: &Compi
             ticks: &[],
         };
 
+        let mut options = options.clone();
+        if let Some(embedded) = &embedded_types
+            && let Err(e) = options.signal_types.load_definitions(embedded)
+        {
+            eprintln!("warning: ignoring bad embedded RedpilerTypes: {e}");
+        }
         let monitor = Arc::new(TaskMonitor::default());
-        let result_graph = pass_pipeline.run_passes(options, &input, graph, monitor);
+        let result_graph = pass_pipeline.run_passes(&options, &input, graph, monitor);
         result.push('\n');
         dump_graph(&mut result, &result_graph, name).unwrap();
         result.push('\n');

@@ -103,41 +103,73 @@ impl DirectBackend {
             NodeType::LoopMemory { loop_id } => {
                 let loop_state = &self.lut_states.loops[loop_id as usize];
                 if loop_state.is_write() {
-                    // Apply the latched write, effective next tick.
-                    // Read ports that observe the written cell wake at
-                    // their next boundary; wake them all next tick so
-                    // a write-created boundary is not missed.
-                    let write_offset = loop_state.write_offset.unwrap();
+                    // A held write input powers the ring repeater
+                    // every tick, so write the next cell as well and
+                    // keep waking while held. The first write of an
+                    // interval is recorded at update time; this
+                    // covers subsequent generations.
+                    let (default_power, side_power) = get_all_input(node);
+                    let input_power = default_power.max(side_power);
                     let group_index = loop_state.group;
-                    if self.lut_states.loops[loop_id as usize].take_write() {
+                    let write_offset = loop_state.write_offset.unwrap();
+                    let write_mode = loop_state.write_mode;
+                    let active = input_power > 0
+                        || write_mode == crate::compile_graph::LoopWriteMode::Analog;
+                    if active
+                        && self.lut_states.loops[loop_id as usize]
+                            .note_write_input(self.tick_gen, input_power)
+                    {
                         self.lut_states.loop_groups[group_index].write(
+                            loop_id as usize,
                             write_offset,
                             self.tick_gen,
-                            15,
+                            write_mode,
+                            input_power,
                         );
-                        let readers: Vec<NodeId> = self
+                        let readers: Vec<(usize, usize, usize)> = self
                             .lut_states
                             .loops
                             .iter()
-                            .filter(|state| state.group == group_index && !state.is_write())
-                            .map(|state| self.nodes.get(state.node_index))
+                            .enumerate()
+                            .filter(|(_, state)| state.group == group_index && !state.is_write())
+                            .map(|(id, state)| (id, state.node_index, state.offset))
                             .collect();
-                        for reader in readers {
+                        for (reader_id, reader_index, reader_offset) in readers {
+                            if !self.lut_states.loops[reader_id]
+                                .claim_wakeup(self.tick_gen.wrapping_add(1))
+                            {
+                                continue;
+                            }
+                            let reader = self.nodes.get(reader_index);
+                            let next = self.lut_states.loop_groups[group_index]
+                                .output_at(reader_offset, self.tick_gen.wrapping_add(1));
+                            let priority = if next < self.nodes[reader].output_power {
+                                mchprs_world::TickPriority::Higher
+                            } else {
+                                mchprs_world::TickPriority::High
+                            };
                             let node = &mut self.nodes[reader];
-                            schedule_tick(
-                                &mut self.scheduler,
-                                reader,
-                                node,
-                                1,
-                                mchprs_world::TickPriority::Higher,
-                            );
+                            schedule_tick(&mut self.scheduler, reader, node, 1, priority);
                         }
+                        let node = &mut self.nodes[node_id];
+                        schedule_tick(
+                            &mut self.scheduler,
+                            node_id,
+                            node,
+                            1,
+                            mchprs_world::TickPriority::Higher,
+                        );
                     }
                     return;
                 }
+                self.lut_states.loops[loop_id as usize].clear_wakeup(self.tick_gen);
+                let loop_state = &self.lut_states.loops[loop_id as usize];
                 let group = &self.lut_states.loop_groups[loop_state.group];
                 let new_strength = group.output_at(loop_state.offset, self.tick_gen);
-                if let Some((delay, priority)) = loop_state.next_wakeup(group, self.tick_gen) {
+                if let Some((delay, priority)) = loop_state.next_wakeup(group, self.tick_gen)
+                    && self.lut_states.loops[loop_id as usize]
+                        .claim_wakeup(self.tick_gen.wrapping_add(delay as u32))
+                {
                     let node = &mut self.nodes[node_id];
                     schedule_tick(&mut self.scheduler, node_id, node, delay, priority);
                 }

@@ -1,6 +1,8 @@
 //! The direct backend does not do code generation and operates on the `CompileNode` graph directly
 
 mod compile;
+#[cfg(test)]
+mod fuzz_audit;
 mod node;
 mod tick;
 mod update;
@@ -179,6 +181,7 @@ impl DirectBackend {
                 &mut self.lut_states.lut1,
                 &mut self.lut_states.lut2,
                 &mut self.lut_states.loops,
+                &mut self.lut_states.loop_groups,
                 self.tick_gen,
                 &mut self.nodes,
                 update,
@@ -436,7 +439,8 @@ impl fmt::Display for DirectBackend {
 mod tests {
     use super::*;
     use crate::compile_graph::{
-        Annotations, CompileGraph, CompileLink, CompileNode, NodeState, NodeType as CompileNodeType,
+        Annotations, CompileGraph, CompileLink, CompileNode, LoopWriteMode, NodeState,
+        NodeType as CompileNodeType,
     };
 
     fn compile_node(ty: CompileNodeType, state: NodeState) -> CompileNode {
@@ -724,6 +728,10 @@ mod tests {
                 group: 0,
                 write_offset: None,
                 transform: core::array::from_fn(|x| x as u8),
+                write_mode: Default::default(),
+                write_pulse_extends: false,
+                read_normal_priority: false,
+                invert_period: 0,
             },
             NodeState::comparator(true, 15),
         ));
@@ -907,6 +915,10 @@ mod tests {
                 group: 7,
                 write_offset: None,
                 transform: identity,
+                write_mode: Default::default(),
+                write_pulse_extends: false,
+                read_normal_priority: false,
+                invert_period: 0,
             },
             NodeState::comparator(false, 0),
         ));
@@ -917,6 +929,10 @@ mod tests {
                 group: 7,
                 write_offset: Some(0),
                 transform: identity,
+                write_mode: Default::default(),
+                write_pulse_extends: false,
+                read_normal_priority: false,
+                invert_period: 0,
             },
             NodeState::comparator(false, 0),
         ));
@@ -932,14 +948,13 @@ mod tests {
         let lever_id = backend.nodes.get(0);
         let read_id = backend.nodes.get(1);
         assert_eq!(backend.nodes[read_id].output_power, 0);
-        // Lever on: write latches, applies at next tick, effective
-        // the tick after (read sees old value in the write tick).
+        // Lever on: the ring repeater at offset 0 powers next tick,
+        // so the read port sees the written cell then (not a tick
+        // later).
         backend.set_node(lever_id, true, 15);
         backend.tick();
-        assert_eq!(backend.nodes[read_id].output_power, 0);
-        backend.set_node(lever_id, false, 0);
-        backend.tick();
         assert_eq!(backend.nodes[read_id].output_power, 15);
+        backend.set_node(lever_id, false, 0);
         // The written cell rotates away and comes back after a period.
         backend.tick();
         assert_eq!(backend.nodes[read_id].output_power, 0);
@@ -964,6 +979,10 @@ mod tests {
                 group: 3,
                 write_offset: None,
                 transform: core::array::from_fn(|x| (x as u8).saturating_sub(1)),
+                write_mode: Default::default(),
+                write_pulse_extends: false,
+                read_normal_priority: false,
+                invert_period: 0,
             },
             NodeState::comparator(true, 15),
         ));
@@ -983,5 +1002,82 @@ mod tests {
         }
         backend.tick();
         assert_eq!(backend.nodes[read_id].output_power, 11);
+    }
+
+    #[test]
+    fn loop_memory_write_modes_and_conflict_priority() {
+        // Read port plus Clear/Set/Analog write ports, all at
+        // offset 0 of an all-15 tape. Same-tick conflicts resolve
+        // Clear > Set > Analog regardless of update order.
+        let mut graph = CompileGraph::default();
+        let identity: [u8; 16] = core::array::from_fn(|x| x as u8);
+        let port = |write_offset: Option<u16>, write_mode: LoopWriteMode| {
+            compile_node(
+                CompileNodeType::LoopMemory {
+                    slots: vec![15, 15, 15, 15].into_boxed_slice(),
+                    offset: 0,
+                    group: 9,
+                    write_offset,
+                    transform: identity,
+                    write_mode,
+                    write_pulse_extends: false,
+                    read_normal_priority: false,
+                    invert_period: 0,
+                },
+                NodeState::comparator(true, 15),
+            )
+        };
+        let _read = graph.add_node(port(None, LoopWriteMode::Or));
+        let mut sources = Vec::new();
+        for mode in [
+            LoopWriteMode::Clear,
+            LoopWriteMode::Set,
+            LoopWriteMode::Analog,
+        ] {
+            let source = graph.add_node(compile_node(
+                CompileNodeType::Comparator {
+                    mode: ComparatorMode::Compare,
+                    far_input: None,
+                    facing_diode: false,
+                },
+                NodeState::comparator(false, 0),
+            ));
+            let write = graph.add_node(port(Some(0), mode));
+            graph.add_edge(source, write, CompileLink::default(0));
+            sources.push(source);
+        }
+        let mut backend = DirectBackend::default();
+        compile::compile(
+            &mut backend,
+            graph,
+            Vec::new(),
+            &CompilerOptions::default(),
+            Arc::new(TaskMonitor::default()),
+        );
+        // Node order: read, clear src, clear, set src, set, analog src, analog.
+        let read_id = backend.nodes.get(0);
+        let clear_id = backend.nodes.get(1);
+        let set_id = backend.nodes.get(3);
+        let analog_id = backend.nodes.get(5);
+        // All three write at once: Clear wins over Set and Analog(7).
+        backend.set_node(analog_id, true, 7);
+        backend.set_node(set_id, true, 15);
+        backend.set_node(clear_id, true, 15);
+        backend.tick();
+        assert_eq!(backend.nodes[read_id].output_power, 0);
+        // Clear released; held Set wins over held Analog.
+        backend.set_node(clear_id, false, 0);
+        backend.tick();
+        assert_eq!(backend.nodes[read_id].output_power, 15);
+        // Set released; Analog writes its exact value, updated
+        // mid-interval.
+        backend.set_node(set_id, false, 0);
+        backend.set_node(analog_id, true, 9);
+        backend.tick();
+        assert_eq!(backend.nodes[read_id].output_power, 9);
+        // Analog writes 0 too (continuous exact write).
+        backend.set_node(analog_id, false, 0);
+        backend.tick();
+        assert_eq!(backend.nodes[read_id].output_power, 0);
     }
 }

@@ -124,18 +124,72 @@ fn eval_node(graph: &CompileGraph, idx: NodeIdx, values: &FxHashMap<NodeIdx, u8>
 }
 
 pub fn try_abstract_cone(graph: &mut CompileGraph) -> bool {
-    // Collect ports, inputs sorted by name for a stable a/b order.
-    let mut inputs: Vec<NodeIdx> = Vec::new();
-    let mut outputs: Vec<NodeIdx> = Vec::new();
+    // Collect ports, then group outputs into components (outputs
+    // whose backward-reachable interiors intersect) so unrelated
+    // parts in the same plot do not block or contaminate each other.
+    let mut all_inputs: Vec<NodeIdx> = Vec::new();
+    let mut all_outputs: Vec<NodeIdx> = Vec::new();
     for idx in graph.node_indices() {
         if let Some(port) = &graph[idx].annotations.port {
             if port.is_input {
-                inputs.push(idx);
+                all_inputs.push(idx);
             } else {
-                outputs.push(idx);
+                all_outputs.push(idx);
             }
         }
     }
+    if all_inputs.is_empty() || all_outputs.is_empty() {
+        return false;
+    }
+    let backward_of = |graph: &CompileGraph, out: NodeIdx| -> FxHashSet<NodeIdx> {
+        let mut seen: FxHashSet<NodeIdx> = FxHashSet::default();
+        let mut stack = vec![out];
+        while let Some(idx) = stack.pop() {
+            for prev in graph.neighbors(idx, Direction::Incoming) {
+                if seen.insert(prev) {
+                    stack.push(prev);
+                }
+            }
+        }
+        seen
+    };
+    let mut groups: Vec<Vec<NodeIdx>> = Vec::new();
+    let mut group_reach: Vec<FxHashSet<NodeIdx>> = Vec::new();
+    for out in all_outputs {
+        let reach = backward_of(graph, out);
+        let mut placed = false;
+        for (group, group_set) in groups.iter_mut().zip(group_reach.iter_mut()) {
+            if !group_set.is_disjoint(&reach) {
+                group.push(out);
+                group_set.extend(reach.iter().copied());
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            groups.push(vec![out]);
+            group_reach.push(reach);
+        }
+    }
+    let mut any = false;
+    for (outputs, reach) in groups.into_iter().zip(group_reach) {
+        let inputs: Vec<NodeIdx> = all_inputs
+            .iter()
+            .copied()
+            .filter(|idx| reach.contains(idx))
+            .collect();
+        if try_abstract_cone_ports(graph, inputs, outputs) {
+            any = true;
+        }
+    }
+    any
+}
+
+fn try_abstract_cone_ports(
+    graph: &mut CompileGraph,
+    mut inputs: Vec<NodeIdx>,
+    outputs: Vec<NodeIdx>,
+) -> bool {
     if inputs.is_empty() || inputs.len() > 2 || outputs.is_empty() {
         return false;
     }
@@ -266,15 +320,18 @@ pub fn try_abstract_cone(graph: &mut CompileGraph) -> bool {
         delay: u8,
         link_ty: LinkType,
         table: Vec<u8>,
+        external: bool,
     }
     let mut plans: Vec<OutputPlan> = Vec::new();
     for &out_idx in &outputs {
         let mut delay: Option<u8> = None;
         let mut link_ty: Option<LinkType> = None;
+        let mut external = false;
         for edge in graph.edges(out_idx, Direction::Incoming) {
             let source = edge.source();
             if !interior.contains(&source) && !input_set.contains(&source) {
-                continue; // external contribution to the sink stays
+                external = true; // external contribution to the sink stays
+                continue;
             }
             let source_level = levels[&source];
             match delay {
@@ -299,6 +356,7 @@ pub fn try_abstract_cone(graph: &mut CompileGraph) -> bool {
             delay,
             link_ty,
             table: Vec::new(),
+            external,
         });
     }
 
@@ -434,7 +492,11 @@ pub fn try_abstract_cone(graph: &mut CompileGraph) -> bool {
             graph.add_edge(inputs[1], lut, CompileLink::side(0));
         }
         graph.add_edge(lut, plan.idx, CompileLink::new(plan.link_ty, 0));
-        graph[plan.idx].annotations.port.as_mut().unwrap().verified = Some(true);
+        // The enumerated table is classified by the output type,
+        // but an external contribution to the sink is not part of
+        // the enumeration, so verification is only claimed without one.
+        graph[plan.idx].annotations.port.as_mut().unwrap().verified =
+            if plan.external { None } else { Some(true) };
     }
     for idx in interior {
         graph.remove_node(idx);

@@ -222,16 +222,16 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
             // repeater contribution: a dominated contribution can be the
             // output during a transient even though it is not in the
             // table's image.
-            let mut bits = 1u16 << table[0];
+            let mut bits = 1u16 << table[0].min(15);
             for ss in 0..16u8 {
                 if default_input.contains(ss) {
-                    bits |= 1 << table[ss as usize];
+                    bits |= 1 << (table[ss as usize]).min(15);
                 }
             }
             for stage in stages {
-                bits |= 1 << stage.base;
+                bits |= 1 << (stage.base).min(15);
                 for contribution in stage.contributions {
-                    bits |= 1 << contribution;
+                    bits |= 1 << contribution.min(15);
                 }
             }
             SSSet(bits)
@@ -244,7 +244,7 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
                 }
                 for b in 0..16u8 {
                     if side_input.contains(b) {
-                        bits |= 1 << table[a as usize * 16 + b as usize];
+                        bits |= 1 << (table[a as usize * 16 + b as usize]).min(15);
                     }
                 }
             }
@@ -255,18 +255,18 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
                         contributions_a,
                         contributions_b,
                     } => {
-                        bits |= 1 << base;
+                        bits |= 1 << (*base).min(15);
                         for contribution in contributions_a.iter().chain(contributions_b) {
-                            bits |= 1 << contribution;
+                            bits |= 1 << (*contribution).min(15);
                         }
                     }
                     crate::compile_graph::Lut2Stage::Lut1(stage) => {
-                        bits |= 1 << stage.base;
+                        bits |= 1 << (stage.base).min(15);
                         for contribution in stage.contributions {
-                            bits |= 1 << contribution;
+                            bits |= 1 << contribution.min(15);
                         }
                     }
-                    crate::compile_graph::Lut2Stage::ThresholdBank => {}
+                    crate::compile_graph::Lut2Stage::ThresholdBank(_) => {}
                 }
             }
             SSSet(bits)
@@ -278,10 +278,10 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
             // possible written 15.
             let mut bits = 1u16 << 15;
             for slot in slots.iter() {
-                let mut value = *slot;
+                let mut value = (*slot).min(15);
                 for _ in 0..16 {
                     bits |= 1 << value;
-                    value = transform[value as usize];
+                    value = transform[value as usize].min(15);
                 }
             }
             SSSet(bits)

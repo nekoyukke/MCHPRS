@@ -1,7 +1,7 @@
 use crate::analog_formula::AnalogFormula;
 use crate::compile_graph::{
-    CompileGraph, CompileLink, CompileNode, Direction, EdgeRef, LinkType, Lut1Stage, Lut2Stage,
-    NodeIdx, NodeState, NodeType,
+    CompileGraph, CompileLink, CompileNode, Direction, EdgeRef, LinkType, LoopWriteMode, Lut1Stage,
+    Lut2Stage, NodeIdx, NodeState, NodeType,
 };
 use crate::string_replacer::StringReplacer;
 use crate::CompilerOptions;
@@ -271,13 +271,15 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
                             write!(f, ", ")?;
                             dump_ss_list(f, contributions_b)?;
                         }
-                        Lut2Stage::ThresholdBank => match AnalogFormula::fit(table) {
-                            Some(formula) => write!(f, "{}", formula.name())?,
-                            None => {
-                                write!(f, "table, ")?;
-                                dump_ss_list(f, &**table)?;
+                        Lut2Stage::ThresholdBank(first_table) => {
+                            match AnalogFormula::fit(first_table) {
+                                Some(formula) => write!(f, "{}", formula.name())?,
+                                None => {
+                                    write!(f, "table, ")?;
+                                    dump_ss_list(f, &**first_table)?;
+                                }
                             }
-                        },
+                        }
                         Lut2Stage::Lut1(stage) => {
                             write!(f, "{}, {}, ", stage.base, stage.decay)?;
                             dump_ss_list(f, &stage.contributions)?;
@@ -293,6 +295,10 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
             group,
             write_offset,
             transform,
+            write_mode,
+            write_pulse_extends,
+            read_normal_priority,
+            invert_period,
         } => {
             write!(
                 f,
@@ -307,7 +313,17 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
                 Some(write_offset) => write!(f, "{}", write_offset)?,
                 None => write!(f, "none")?,
             }
-            write!(f, ", {}", inputs.default_inputs())
+            // Write mode code (LoopWriteMode::code, +8 if the
+            // replaced element extends short pulses).
+            let mode_code = write_mode.code()
+                + if *write_pulse_extends { 8 } else { 0 }
+                + if *read_normal_priority { 16 } else { 0 }
+                + if *invert_period > 0 { 32 } else { 0 };
+            if *write_mode == LoopWriteMode::Subtract {
+                write!(f, ", {}, {}", mode_code, inputs.side_inputs())
+            } else {
+                write!(f, ", {}, {}", mode_code, inputs.default_inputs())
+            }
         }
     }?;
 
@@ -664,7 +680,7 @@ impl<'a> Lexer<'a> {
             num_string.push(*c);
             self.src_iter.next();
         }
-        let num: u32 = num_string.parse().unwrap();
+        let num: u32 = num_string.parse().unwrap_or(u32::MAX);
         let token = Token::new(pos, TokenType::Int(num));
         self.tokens.push(token);
     }
@@ -1034,7 +1050,7 @@ impl Parser {
                 self.expect_token(&[TokenType::Comma])?;
                 let (_, facing_diode) = self.expect_bool()?;
                 self.expect_token(&[TokenType::Comma])?;
-                let (_, output_strength) = self.expect_int()?;
+                let output_strength = self.expect_ss()?;
                 self.expect_token(&[TokenType::Comma])?;
                 let mut inputs = self.parse_input_list(LinkType::Default)?;
                 self.expect_token(&[TokenType::Comma])?;
@@ -1043,7 +1059,7 @@ impl Parser {
                 ast::Component {
                     name,
                     inputs,
-                    node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
+                    node_state: NodeState::comparator(output_strength > 0, output_strength),
                     node_ty: NodeType::Comparator {
                         mode,
                         far_input,
@@ -1103,18 +1119,18 @@ impl Parser {
                 }
             }
             ComponentType::AnalogLut1 => {
-                let (_, output_strength) = self.expect_int()?;
+                let output_strength = self.expect_ss()?;
                 self.expect_token(&[TokenType::Comma])?;
                 let (delay, sampled) = if matches!(
                     self.tokens.peek().map(|token| &token.ty),
                     Some(TokenType::Delay)
                 ) {
                     self.expect_token(&[TokenType::Delay])?;
-                    let (_, delay) = self.expect_int()?;
+                    let delay = self.expect_delay()?;
                     self.expect_token(&[TokenType::Comma])?;
                     let kind = self.expect_token(&[TokenType::Sampled, TokenType::Staged])?;
                     self.expect_token(&[TokenType::Comma])?;
-                    (delay as u8, kind.ty == TokenType::Sampled)
+                    (delay, kind.ty == TokenType::Sampled)
                 } else {
                     (1, false)
                 };
@@ -1129,7 +1145,10 @@ impl Parser {
                         Some(TokenType::Comma)
                     )
                 {
-                    unreachable!()
+                    // Missing comma / stage list: a parse error, not
+                    // a panic, on malformed input.
+                    let token = self.expect_token(&[TokenType::Comma])?;
+                    unreachable!("expect_token returned {token:?}")
                 } else {
                     // Staged form (also the legacy form): either one
                     // bare contribution list, or per stage
@@ -1151,15 +1170,15 @@ impl Parser {
                             });
                         } else {
                             let _ = stage_index;
-                            let (_, base) = self.expect_int()?;
+                            let base = self.expect_ss()?;
                             self.expect_token(&[TokenType::Comma])?;
-                            let (_, decay) = self.expect_int()?;
+                            let decay = self.expect_ss()?;
                             self.expect_token(&[TokenType::Comma])?;
                             let contributions = self.parse_ss_list::<15>()?;
                             stages.push(Lut1Stage {
-                                base: base as u8,
+                                base,
                                 contributions,
-                                decay: decay as u8,
+                                decay,
                             });
                         }
                     }
@@ -1169,7 +1188,7 @@ impl Parser {
                 ast::Component {
                     name,
                     inputs,
-                    node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
+                    node_state: NodeState::comparator(output_strength > 0, output_strength),
                     node_ty: NodeType::AnalogLut1 {
                         table,
                         stages,
@@ -1179,18 +1198,18 @@ impl Parser {
                 }
             }
             ComponentType::AnalogLut2 => {
-                let (_, output_strength) = self.expect_int()?;
+                let output_strength = self.expect_ss()?;
                 self.expect_token(&[TokenType::Comma])?;
                 let (delay, sampled) = if matches!(
                     self.tokens.peek().map(|token| &token.ty),
                     Some(TokenType::Delay)
                 ) {
                     self.expect_token(&[TokenType::Delay])?;
-                    let (_, delay) = self.expect_int()?;
+                    let delay = self.expect_delay()?;
                     self.expect_token(&[TokenType::Comma])?;
                     let kind = self.expect_token(&[TokenType::Sampled, TokenType::Staged])?;
                     self.expect_token(&[TokenType::Comma])?;
-                    (delay as u8, kind.ty == TokenType::Sampled)
+                    (delay, kind.ty == TokenType::Sampled)
                 } else {
                     (1, false)
                 };
@@ -1210,7 +1229,7 @@ impl Parser {
                         if sampled {
                             Vec::new()
                         } else {
-                            vec![Lut2Stage::ThresholdBank]
+                            vec![Lut2Stage::ThresholdBank(formula.table())]
                         },
                     ),
                     TokenType::Table => {
@@ -1221,13 +1240,13 @@ impl Parser {
                             if sampled {
                                 Vec::new()
                             } else {
-                                vec![Lut2Stage::ThresholdBank]
+                                vec![Lut2Stage::ThresholdBank(Box::new(table))]
                             },
                         )
                     }
                     TokenType::Contrib => {
                         self.expect_token(&[TokenType::Comma])?;
-                        let (_, base) = self.expect_int()?;
+                        let base = self.expect_ss()?;
                         self.expect_token(&[TokenType::Comma])?;
                         let contributions_a = self.parse_ss_list::<15>()?;
                         self.expect_token(&[TokenType::Comma])?;
@@ -1235,7 +1254,7 @@ impl Parser {
                         let mut table = Box::new([0u8; 256]);
                         for a in 0..16 {
                             for b in 0..16 {
-                                table[a * 16 + b] = (base as u8)
+                                table[a * 16 + b] = base
                                     .max(contributions_a.iter().take(a).copied().max().unwrap_or(0))
                                     .max(
                                         contributions_b.iter().take(b).copied().max().unwrap_or(0),
@@ -1245,7 +1264,7 @@ impl Parser {
                         (
                             table,
                             vec![Lut2Stage::Contributions {
-                                base: base as u8,
+                                base,
                                 contributions_a,
                                 contributions_b,
                             }],
@@ -1257,19 +1276,19 @@ impl Parser {
                 if !sampled {
                     for _ in 1..delay.max(1) {
                         self.expect_token(&[TokenType::Comma])?;
-                        let (_, base) = self.expect_int()?;
+                        let base = self.expect_ss()?;
                         self.expect_token(&[TokenType::Comma])?;
-                        let (_, decay) = self.expect_int()?;
+                        let decay = self.expect_ss()?;
                         self.expect_token(&[TokenType::Comma])?;
                         let contributions = self.parse_ss_list::<15>()?;
                         let stage = Lut1Stage {
-                            base: base as u8,
+                            base,
                             contributions,
-                            decay: decay as u8,
+                            decay,
                         };
                         let stage_table = stage.table();
                         for entry in table.iter_mut() {
-                            *entry = stage_table[entry.saturating_sub(decay as u8) as usize];
+                            *entry = stage_table[entry.saturating_sub(decay) as usize];
                         }
                         stages.push(Lut2Stage::Lut1(stage));
                     }
@@ -1281,7 +1300,7 @@ impl Parser {
                 ast::Component {
                     name,
                     inputs,
-                    node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
+                    node_state: NodeState::comparator(output_strength > 0, output_strength),
                     node_ty: NodeType::AnalogLut2 {
                         table,
                         stages,
@@ -1291,14 +1310,20 @@ impl Parser {
                 }
             }
             ComponentType::LoopMemory => {
-                let (_, output_strength) = self.expect_int()?;
+                let output_strength = self.expect_ss()?;
                 self.expect_token(&[TokenType::Comma])?;
                 let (_, offset) = self.expect_int()?;
                 self.expect_token(&[TokenType::Comma])?;
                 self.expect_token(&[TokenType::LeftBracket])?;
                 let mut slots = Vec::new();
                 loop {
-                    let (_, value) = self.expect_int()?;
+                    let (token, value) = self.expect_int()?;
+                    if value > 15 {
+                        return Err(RILParserError::new(
+                            token.pos,
+                            "loop memory slot strength must be at most 15",
+                        ));
+                    }
                     slots.push(value as u8);
                     let comma_or_bracket =
                         self.expect_token(&[TokenType::Comma, TokenType::RightBracket])?;
@@ -1309,7 +1334,17 @@ impl Parser {
                 // Legacy form ends here: boolean slots, identity
                 // transform, group 0, read port. New form continues
                 // with transform, group, write offset, inputs.
-                let (slots, transform, group, write_offset, inputs) = if matches!(
+                let (
+                    slots,
+                    transform,
+                    group,
+                    write_offset,
+                    write_mode,
+                    write_pulse_extends,
+                    read_normal_priority,
+                    invert_period,
+                    inputs,
+                ) = if matches!(
                     self.tokens.peek().map(|token| &token.ty),
                     Some(TokenType::Comma)
                 ) {
@@ -1326,11 +1361,56 @@ impl Parser {
                         None
                     } else {
                         let (_, write_offset) = self.expect_int()?;
-                        Some(write_offset as u16)
+                        Some(u16::try_from(write_offset).unwrap_or(u16::MAX))
                     };
                     self.expect_token(&[TokenType::Comma])?;
-                    let inputs = self.parse_input_list(LinkType::Default)?;
-                    (slots, transform, group, write_offset, inputs)
+                    // Optional write mode code before the input
+                    // list (older dumps go straight to `[`).
+                    let (write_mode, write_pulse_extends, read_normal_priority, invert_period) = if matches!(
+                        self.tokens.peek().map(|token| &token.ty),
+                        Some(TokenType::Int(_))
+                    ) {
+                        let (token, code) = self.expect_int()?;
+                        let mode = LoopWriteMode::from_code(code % 8).ok_or_else(|| {
+                            RILParserError::new(token.pos, "unknown loop write mode code")
+                        })?;
+                        if code >= 64 {
+                            return Err(RILParserError::new(
+                                token.pos,
+                                "unknown loop write mode code",
+                            ));
+                        }
+                        self.expect_token(&[TokenType::Comma])?;
+                        (
+                            mode,
+                            code & 8 != 0,
+                            code & 16 != 0,
+                            if code & 32 != 0 {
+                                (slots.len() / 2) as u16
+                            } else {
+                                0
+                            },
+                        )
+                    } else {
+                        (LoopWriteMode::Or, false, false, 0)
+                    };
+                    let link_ty = if write_mode == LoopWriteMode::Subtract {
+                        LinkType::Side
+                    } else {
+                        LinkType::Default
+                    };
+                    let inputs = self.parse_input_list(link_ty)?;
+                    (
+                        slots,
+                        transform,
+                        group,
+                        write_offset,
+                        write_mode,
+                        write_pulse_extends,
+                        read_normal_priority,
+                        invert_period,
+                        inputs,
+                    )
                 } else {
                     (
                         slots
@@ -1340,19 +1420,27 @@ impl Parser {
                         core::array::from_fn(|x| x as u8),
                         0,
                         None,
+                        LoopWriteMode::Or,
+                        false,
+                        false,
+                        0,
                         Vec::new(),
                     )
                 };
                 ast::Component {
                     name,
                     inputs,
-                    node_state: NodeState::comparator(output_strength > 0, output_strength as u8),
+                    node_state: NodeState::comparator(output_strength > 0, output_strength),
                     node_ty: NodeType::LoopMemory {
                         slots: slots.into_boxed_slice(),
-                        offset: offset as u16,
+                        offset: u16::try_from(offset).unwrap_or(u16::MAX),
                         group,
                         write_offset,
                         transform,
+                        write_mode,
+                        write_pulse_extends,
+                        read_normal_priority,
+                        invert_period,
                     },
                 }
             }
@@ -1497,6 +1585,30 @@ impl Parser {
         )?;
         let val = token.ty.unwrap_int();
         Ok((token, val))
+    }
+
+    /// An integer that must be a signal strength (0..=15).
+    fn expect_ss(&mut self) -> RILParserResult<u8> {
+        let (token, value) = self.expect_int()?;
+        if value > 15 {
+            return Err(RILParserError::new(
+                token.pos,
+                "signal strength must be at most 15",
+            ));
+        }
+        Ok(value as u8)
+    }
+
+    /// An integer that must be a delay (1..=255).
+    fn expect_delay(&mut self) -> RILParserResult<u8> {
+        let (token, value) = self.expect_int()?;
+        if value == 0 || value > 255 {
+            return Err(RILParserError::new(
+                token.pos,
+                "delay must be between 1 and 255",
+            ));
+        }
+        Ok(value as u8)
     }
 
     fn expect_bool(&mut self) -> RILParserResult<(Token, bool)> {
@@ -1671,5 +1783,44 @@ mod tests {
             Token::new(147, RightCurlyBrace),
         ];
         assert_eq!(&actual_tokens, expected_tokens);
+    }
+    #[test]
+    fn malformed_ril_errors_instead_of_panicking() {
+        // Missing comma after an AnalogLut1 table.
+        let src = "circuit { %0 = analog_lut1 0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] [] }";
+        assert!(RILModule::parse_from_string(src).is_err());
+        // Huge integer literal.
+        let src = "circuit { %0 = analog_lut1 99999999999999999999999, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [] }";
+        assert!(RILModule::parse_from_string(src).is_err());
+        // Out-of-range strength.
+        let src = "circuit { %0 = loop_memory 16, 0, [0, 0, 0] }";
+        assert!(RILModule::parse_from_string(src).is_err());
+    }
+
+    #[test]
+    fn loop_memory_write_mode_round_trips() {
+        // Mode code 4 (Subtract) + 16 (normal priority).
+        let src = "circuit @test { %1 = lever false %0 = loop_memory 11, 0, [11, 11, 11, 11], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 7, 0, 20, [%1:0] }";
+        let module = RILModule::parse_from_string(src).unwrap();
+        let (_, global) = module.globals.iter().next().unwrap();
+        let crate::ril::ast::Global::Circuit(circuit) = global else {
+            panic!("expected circuit");
+        };
+        let graph = module.get_graph(circuit);
+        let mut dumped = String::new();
+        dump_graph(&mut dumped, &graph, "test").unwrap();
+        assert!(dumped.contains(", 20,"), "dumped: {dumped}");
+        // And the dump parses again.
+        RILModule::parse_from_string(&format!("circuit @test {{ {} }}", {
+            // Strip the outer circuit wrapper from the dump.
+            let inner = dumped
+                .trim()
+                .strip_prefix("circuit @test {")
+                .unwrap()
+                .strip_suffix('}')
+                .unwrap();
+            inner.to_owned()
+        }))
+        .unwrap();
     }
 }

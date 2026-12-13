@@ -51,7 +51,8 @@ fn run_test(
     update: bool,
     test_src: &mut StringReplacer,
 ) -> TestOutcome {
-    let Some((world, bounds)) = crate::load_world(test_path, &test.schematic_path) else {
+    let Some((world, bounds, embedded_types)) = crate::load_world(test_path, &test.schematic_path)
+    else {
         return TestOutcome::Failed;
     };
 
@@ -69,8 +70,14 @@ fn run_test(
         },
         None => build_pass_pipeline(&registry, &test.options),
     };
+    let mut options = test.options.clone();
+    if let Some(embedded) = &embedded_types
+        && let Err(e) = options.signal_types.load_definitions(embedded)
+    {
+        eprintln!("warning: ignoring bad embedded RedpilerTypes: {e}");
+    }
     let monitor = Arc::new(TaskMonitor::default());
-    let result_graph = pass_pipeline.run_passes(&test.options, &input, test.graph, monitor);
+    let result_graph = pass_pipeline.run_passes(&options, &input, test.graph, monitor);
     let test_path = match test_root {
         Some(test_root) => test_path.strip_prefix(test_root).unwrap(),
         None => test_path,

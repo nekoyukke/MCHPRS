@@ -67,9 +67,9 @@ pub fn attach_markers(
     markers: &[(BlockPos, PortMarker)],
 ) -> usize {
     let mut attached = 0;
-    let mut seen_names: FxHashSet<(bool, String)> = FxHashSet::default();
+    let mut seen_names: FxHashSet<String> = FxHashSet::default();
     for (pos, marker) in markers {
-        if !seen_names.insert((marker.is_input, marker.name.clone())) {
+        if seen_names.contains(&marker.name) {
             warn!(
                 "duplicate port marker {}:{} at {}, skipping",
                 if marker.is_input { "in" } else { "out" },
@@ -114,6 +114,7 @@ pub fn attach_markers(
             signal_type: signal_type.clone(),
             verified: None,
         });
+        seen_names.insert(marker.name.clone());
         attached += 1;
     }
     attached
@@ -121,12 +122,12 @@ pub fn attach_markers(
 
 fn port_node_for(graph: &CompileGraph, sign_pos: BlockPos) -> Option<NodeIdx> {
     let neighbours = [
-        BlockPos::new(sign_pos.x + 1, sign_pos.y, sign_pos.z),
-        BlockPos::new(sign_pos.x - 1, sign_pos.y, sign_pos.z),
-        BlockPos::new(sign_pos.x, sign_pos.y + 1, sign_pos.z),
-        BlockPos::new(sign_pos.x, sign_pos.y - 1, sign_pos.z),
-        BlockPos::new(sign_pos.x, sign_pos.y, sign_pos.z + 1),
-        BlockPos::new(sign_pos.x, sign_pos.y, sign_pos.z - 1),
+        BlockPos::new(sign_pos.x.wrapping_add(1), sign_pos.y, sign_pos.z),
+        BlockPos::new(sign_pos.x.wrapping_sub(1), sign_pos.y, sign_pos.z),
+        BlockPos::new(sign_pos.x, sign_pos.y.wrapping_add(1), sign_pos.z),
+        BlockPos::new(sign_pos.x, sign_pos.y.wrapping_sub(1), sign_pos.z),
+        BlockPos::new(sign_pos.x, sign_pos.y, sign_pos.z.wrapping_add(1)),
+        BlockPos::new(sign_pos.x, sign_pos.y, sign_pos.z.wrapping_sub(1)),
     ];
     let mut candidates: Vec<NodeIdx> = Vec::new();
     for idx in graph.node_indices() {

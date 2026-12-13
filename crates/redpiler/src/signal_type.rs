@@ -125,7 +125,7 @@ impl SignalType {
     pub fn group_of(&self, strength: u8) -> usize {
         self.groups
             .iter()
-            .position(|group| group.strengths & (1 << strength) != 0)
+            .position(|group| group.strengths & (1 << strength.min(15)) != 0)
             .expect("partition covers all strengths")
     }
 
@@ -238,12 +238,16 @@ impl SignalTypeRegistry {
     /// ignored. Later definitions override earlier ones with the same
     /// name, which is how config overrides schematic metadata.
     pub fn load_definitions(&mut self, text: &str) -> Result<()> {
+        // Atomic: parse everything first; on error nothing applies.
+        let mut parsed = Vec::new();
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
-            let ty = SignalType::parse(line)?;
+            parsed.push(SignalType::parse(line)?);
+        }
+        for ty in parsed {
             self.types.insert(ty.name.clone(), ty);
         }
         Ok(())
@@ -256,6 +260,13 @@ impl SignalTypeRegistry {
             Ok(text) => self.load_definitions(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(err(format!("reading {}: {e}", path.display()))),
+        }
+    }
+
+    /// Merge another registry over this one, by name.
+    pub fn merge(&mut self, other: &SignalTypeRegistry) {
+        for (name, ty) in &other.types {
+            self.types.insert(name.clone(), ty.clone());
         }
     }
 
@@ -400,5 +411,14 @@ mod tests {
         reloaded.load_definitions(&text).unwrap();
         assert_eq!(reloaded.get("Maybe"), registry.get("Maybe"));
         assert_eq!(reloaded.get("Bool"), registry.get("Bool"));
+    }
+    #[test]
+    fn load_definitions_is_atomic() {
+        let mut registry = SignalTypeRegistry::default();
+        // A bad line must not leave earlier definitions applied.
+        assert!(registry
+            .load_definitions("New := [0] | [1:15]\nBad := [0] | [2:15]")
+            .is_err());
+        assert!(registry.get("New").is_none());
     }
 }

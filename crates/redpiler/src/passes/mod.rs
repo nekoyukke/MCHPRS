@@ -1,6 +1,6 @@
-mod analysis;
-mod frontend;
-mod opt;
+pub(crate) mod analysis;
+pub(crate) mod frontend;
+pub(crate) mod opt;
 
 use mchprs_world::World;
 use rustc_hash::{FxHashMap, FxHashSet};

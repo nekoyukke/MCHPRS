@@ -719,6 +719,9 @@ impl Plot {
         )) {
             debug!("ignoring bad redpiler types config: {e}");
         }
+        // An explicit `--types-file=` on the command line was loaded
+        // into options already; it wins over embedded and config.
+        registry.merge(&options.signal_types);
         options.signal_types = registry;
         debug!("Starting redpiler");
         self.scoreboard
