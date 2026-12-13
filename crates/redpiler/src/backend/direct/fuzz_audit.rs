@@ -1312,6 +1312,56 @@ fn fuzz_relaxed_boundary_equivalence() {
     // not apply to them (bench final sinks indeed differ).
 }
 
+/// Shared-operand cone: one subtract stage fans out to 2-4 identity
+/// chains of equal length, each ending in a lamp. Only the bold
+/// auto-cone phase folds this (the fanout node is interior).
+fn gen_shared_operand(rng: &mut Rng) -> Circuit {
+    let mut graph = CompileGraph::default();
+    let mut sources = Vec::new();
+    let mut lever_out: Vec<u8> = Vec::new();
+    for _ in 0..2 {
+        let on = rng.coin();
+        let mut lever = node(CompileNodeType::Lever, NodeState::simple(on));
+        lever.is_input = true;
+        let lever = graph.add_node(lever);
+        sources.push(lever);
+        lever_out.push(if on { 15 } else { 0 });
+    }
+    let shared_out = lever_out[0].saturating_sub(lever_out[1]);
+    let shared = graph.add_node(comparator(ComparatorMode::Subtract, shared_out));
+    graph.add_edge(sources[0], shared, CompileLink::default(0));
+    graph.add_edge(sources[1], shared, CompileLink::side(0));
+    let branches = 2 + rng.below(3) as usize;
+    let depth = 2 + rng.below(3) as usize;
+    let mut sinks = Vec::new();
+    for _ in 0..branches {
+        let mut prev = shared;
+        for _ in 0..depth {
+            let identity = graph.add_node(comparator(ComparatorMode::Compare, shared_out));
+            graph.add_edge(prev, identity, CompileLink::default(0));
+            prev = identity;
+        }
+        let mut sink = node(CompileNodeType::Lamp, NodeState::simple(shared_out > 0));
+        sink.is_output = true;
+        let sink = graph.add_node(sink);
+        graph.add_edge(prev, sink, CompileLink::default(0));
+        sinks.push(sink);
+    }
+    Circuit {
+        graph,
+        sources,
+        sinks,
+        ticks: Vec::new(),
+    }
+}
+
+#[test]
+fn fuzz_shared_operand_equivalence() {
+    for seed in 0..5_000u64 {
+        check_equivalence(0x1dd_0000 + seed, 60, gen_shared_operand);
+    }
+}
+
 /// Performance comparison (ignored; run in release:
 /// `cargo test --release -p mchprs_redpiler perf_measurements -- --ignored --nocapture`).
 ///

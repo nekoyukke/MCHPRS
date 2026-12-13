@@ -448,4 +448,45 @@ mod tests {
             .is_err());
         assert!(registry.get("New").is_none());
     }
+    #[test]
+    fn random_malformed_definitions_never_panic() {
+        let fragments = [
+            "Bool",
+            ":=",
+            "[0]",
+            "|",
+            "[1:15]",
+            "Empty",
+            "[99:100]",
+            "in:a:Bool",
+            "out:",
+            "::::",
+            "[a:b]",
+            "4NumSys",
+            "\n",
+            " ",
+            "[0:3]",
+            "]",
+            "[",
+            "VeryLongName0123456789",
+        ];
+        let mut state = 0x0fed_cba9_8765_4321u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 16) as usize;
+            let mut src = String::new();
+            for _ in 0..len {
+                src.push_str(fragments[(next() as usize) % fragments.len()]);
+            }
+            let _ = SignalType::parse(&src);
+            let mut registry = SignalTypeRegistry::default();
+            let _ = registry.load_definitions(&src);
+            let _ = PortMarker::parse(&src);
+        }
+    }
 }

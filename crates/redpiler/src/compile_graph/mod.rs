@@ -46,6 +46,13 @@ impl TypedInput {
         })
     }
 
+    pub fn analog() -> TypedInput {
+        TypedInput {
+            group_of: core::array::from_fn(|i| i as u8),
+            groups: 16,
+        }
+    }
+
     pub fn is_bool(&self) -> bool {
         *self == TypedInput::bool()
     }

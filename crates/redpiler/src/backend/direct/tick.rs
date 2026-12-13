@@ -158,13 +158,13 @@ impl DirectBackend {
                                 continue;
                             };
                             if !self.lut_states.loops[reader_id]
-                                .claim_wakeup(self.tick_gen.wrapping_add(delay as u32))
+                                .claim_wakeup(self.tick_gen.wrapping_add(delay as u64))
                             {
                                 continue;
                             }
                             let reader = self.nodes.get(reader_index);
                             let next = self.lut_states.loop_groups[group_index]
-                                .output_at(reader_offset, self.tick_gen.wrapping_add(delay as u32));
+                                .output_at(reader_offset, self.tick_gen.wrapping_add(delay as u64));
                             let priority = self.lut_states.loops[reader_id]
                                 .wake_priority(next, self.nodes[reader].output_power);
                             let node = &mut self.nodes[reader];
@@ -187,7 +187,7 @@ impl DirectBackend {
                 let new_strength = group.output_at(loop_state.offset, self.tick_gen);
                 if let Some((delay, priority)) = loop_state.next_wakeup(group, self.tick_gen, 15)
                     && self.lut_states.loops[loop_id as usize]
-                        .claim_wakeup(self.tick_gen.wrapping_add(delay as u32))
+                        .claim_wakeup(self.tick_gen.wrapping_add(delay as u64))
                 {
                     let node = &mut self.nodes[node_id];
                     schedule_tick(&mut self.scheduler, node_id, node, delay, priority);

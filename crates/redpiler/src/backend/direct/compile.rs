@@ -36,7 +36,7 @@ fn compile_node(
 ) -> Node {
     let node = &graph[node_idx];
 
-    const MAX_INPUTS: usize = 255;
+    const MAX_INPUTS: usize = u16::MAX as usize;
 
     let mut default_input_count = 0;
     let mut side_input_count = 0;
@@ -63,34 +63,33 @@ fn compile_node(
             .min(15)
             .saturating_sub(distance);
         match weight.ty {
+            // Counts saturate instead of panicking: a hand-written
+            // RIL graph or a huge build can fan more than 65535
+            // links into one node, and crashing the plot thread is
+            // worse than the (absurd-case) count inaccuracy.
             LinkType::Default => {
-                if default_input_count >= MAX_INPUTS {
-                    panic!(
-                        "Exceeded the maximum number of default inputs {}",
-                        MAX_INPUTS
-                    );
-                }
-                default_input_count += 1;
+                default_input_count = (default_input_count + 1).min(MAX_INPUTS);
                 default_input_power = default_input_power.max(ss);
-                default_inputs.ss_counts[ss as usize] += 1;
+                default_inputs.ss_counts[ss as usize] =
+                    default_inputs.ss_counts[ss as usize].saturating_add(1);
             }
             LinkType::Side => {
-                if side_input_count >= MAX_INPUTS {
-                    panic!("Exceeded the maximum number of side inputs {}", MAX_INPUTS);
-                }
-                side_input_count += 1;
+                side_input_count = (side_input_count + 1).min(MAX_INPUTS);
                 side_input_power = side_input_power.max(ss);
-                side_inputs.ss_counts[ss as usize] += 1;
+                side_inputs.ss_counts[ss as usize] =
+                    side_inputs.ss_counts[ss as usize].saturating_add(1);
             }
         }
     }
     stats.default_link_count += default_input_count;
     stats.side_link_count += side_input_count;
 
-    // Make sure signal strength buckets add up to 255 so we can easily check for all zeros in
+    // Make sure signal strength buckets add up to 65535 so we can easily check for all zeros in
     // get_bool_input
-    default_inputs.ss_counts[0] += (MAX_INPUTS - default_input_count) as u8;
-    side_inputs.ss_counts[0] += (MAX_INPUTS - side_input_count) as u8;
+    default_inputs.ss_counts[0] =
+        default_inputs.ss_counts[0].saturating_add((MAX_INPUTS - default_input_count) as u16);
+    side_inputs.ss_counts[0] =
+        side_inputs.ss_counts[0].saturating_add((MAX_INPUTS - side_input_count) as u16);
 
     use crate::compile_graph::NodeType as CNodeType;
     // Group forward links by target type for update locality, but
@@ -450,7 +449,7 @@ pub fn compile(
             loop_state.next_wakeup(group, 0, 15)
         };
         if let Some((delay, priority)) = wakeup
-            && backend.lut_states.loops[loop_id].claim_wakeup(delay as u32)
+            && backend.lut_states.loops[loop_id].claim_wakeup(delay as u64)
         {
             let node_id = backend
                 .nodes
@@ -517,9 +516,9 @@ pub fn compile(
             let delay = (entry.ticks_left as usize).clamp(1, 15);
             match backend.nodes[*node].ty {
                 NodeType::AnalogLut1 { lut_id } => backend.lut_states.lut1[lut_id as usize]
-                    .note_external_tick(delay as u32, entry.tick_priority),
+                    .note_external_tick(delay as u64, entry.tick_priority),
                 NodeType::AnalogLut2 { lut_id } => backend.lut_states.lut2[lut_id as usize]
-                    .note_external_tick(delay as u32, entry.tick_priority),
+                    .note_external_tick(delay as u64, entry.tick_priority),
                 _ => {}
             }
             backend

@@ -47,7 +47,15 @@ macro_rules! gen_config {
         impl ServerConfig {
             fn load(config_file: &str) -> ServerConfig {
                 let str = fs::read_to_string("Config.toml").unwrap_or_default();
-                let mut doc = str.parse::<DocumentMut>().unwrap();
+                // A corrupt operator config must not panic the
+                // server at startup; fall back to defaults.
+                let mut doc = match str.parse::<DocumentMut>() {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        eprintln!("Config.toml is invalid ({err}); using defaults");
+                        DocumentMut::new()
+                    }
+                };
                 #[cfg(not(feature = "luckperms"))]
                 assert!(
                     !doc.contains_key("luckperms"),
@@ -61,11 +69,29 @@ macro_rules! gen_config {
 
                 let patched = doc.to_string();
                 if str != patched {
-                    let mut file = fs::OpenOptions::new().create(true).write(true).open(&config_file).unwrap();
-                    write!(file, "{}", patched).unwrap();
+                    match fs::OpenOptions::new().create(true).write(true).open(&config_file) {
+                        Ok(mut file) => {
+                            let _ = write!(file, "{}", patched);
+                        }
+                        Err(err) => eprintln!("could not write {config_file}: {err}"),
+                    }
                 }
 
-                toml::from_str(&patched).unwrap()
+                match toml::from_str(&patched) {
+                    Ok(config) => config,
+                    Err(err) => {
+                        // Wrong-typed values etc.: rebuild from
+                        // defaults rather than panicking.
+                        eprintln!("Config.toml values are invalid ({err}); using defaults");
+                        let mut doc = DocumentMut::new();
+                        $(
+                            $( #[$attr] )?
+                            <$type as ConfigSerializeDefault>::fix_config($default, stringify!($name), &mut doc);
+                        )*
+                        toml::from_str(&doc.to_string())
+                            .expect("default config must parse")
+                    }
+                }
             }
         }
     };

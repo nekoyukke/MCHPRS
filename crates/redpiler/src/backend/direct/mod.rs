@@ -150,7 +150,7 @@ pub struct DirectBackend {
     /// Tick generation, incremented at the start of every `tick`. Used by
     /// `LutState` to tell thresholds due later in the current tick from
     /// thresholds due at the next tick.
-    tick_gen: u32,
+    tick_gen: u64,
 }
 
 impl DirectBackend {
@@ -210,10 +210,13 @@ impl DirectBackend {
                 continue;
             }
 
-            // Safety: signal strength is never larger than 15
-            unsafe {
-                *inputs.ss_counts.get_unchecked_mut(old_power as usize) -= 1;
-                *inputs.ss_counts.get_unchecked_mut(new_power as usize) += 1;
+            // Saturating: counts cap at u16::MAX for absurd fan-in
+            // (see compile.rs); never wrap or panic here.
+            if let Some(count) = inputs.ss_counts.get_mut(old_power as usize) {
+                *count = count.saturating_sub(1);
+            }
+            if let Some(count) = inputs.ss_counts.get_mut(new_power as usize) {
+                *count = count.saturating_add(1);
             }
 
             update::update_node(
@@ -381,23 +384,17 @@ fn schedule_tick(
 }
 
 fn get_bool_input(node: &Node) -> bool {
-    // During compilation its ensured all signal strength buckets add up to 255
-    // So if and only if the zero bucket contains 255 is the input zero
-    node.default_inputs.ss_counts[0] != 255
+    // During compilation its ensured all signal strength buckets add up to 65535
+    // So if and only if the zero bucket contains 65535 is the input zero
+    node.default_inputs.ss_counts[0] != u16::MAX
 }
 
 fn get_bool_side(node: &Node) -> bool {
-    node.side_inputs.ss_counts[0] != 255
+    node.side_inputs.ss_counts[0] != u16::MAX
 }
 
-fn last_index_positive(array: &[u8; 16]) -> u32 {
-    // Note: this might be slower on big-endian systems
-    let value = u128::from_le_bytes(*array);
-    if value == 0 {
-        0
-    } else {
-        15 - (value.leading_zeros() >> 3)
-    }
+fn last_index_positive(array: &[u16; 16]) -> u32 {
+    array.iter().rposition(|count| *count > 0).unwrap_or(0) as u32
 }
 
 fn get_all_input(node: &Node) -> (u8, u8) {

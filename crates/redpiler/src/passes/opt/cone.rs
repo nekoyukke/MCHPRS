@@ -850,14 +850,37 @@ fn try_abstract_cone_ports(
 /// initial-state verification as a marked cone. Anything else is
 /// left alone. Returns the number of cones replaced.
 pub fn try_abstract_auto_cones(graph: &mut CompileGraph, limits: LutLimits) -> usize {
+    // Two phases: the conservative boundary estimation first
+    // (fanout nodes are separators), then a bolder phase that
+    // also folds shared-operand components (fanout nodes become
+    // interior, merging their consumers into one component),
+    // guesses the Bool partition for 3-4 analog inputs (proven
+    // or refuted by full analog enumeration), accepts up to 16
+    // outputs, and folds 3-input analog cones when the entry
+    // limit allows a 4096-entry table. Every fold still passes
+    // the same enumeration + initial-state verification; the
+    // bolder phase only widens which boundaries are *tried*.
+    // Feedback components and same-tick-observing outputs stay
+    // rejected in both phases: fuzzing produced counterexamples
+    // for both, and no enumeration of the steady-state function
+    // can prove the transient ordering inside a loop or a
+    // same-tick sample.
+    try_abstract_auto_cones_phase(graph, limits, false)
+        + try_abstract_auto_cones_phase(graph, limits, true)
+}
+
+fn try_abstract_auto_cones_phase(graph: &mut CompileGraph, limits: LutLimits, bold: bool) -> usize {
     let limits = limits.sanitized();
-    fn candidate(graph: &CompileGraph, idx: NodeIdx) -> bool {
+    fn candidate(graph: &CompileGraph, idx: NodeIdx, bold: bool) -> bool {
         let node = &graph[idx];
         if !node.is_removable() || node.annotations.port.is_some() {
             return false;
         }
         if node_delay(&node.ty).is_none() || matches!(node.ty, NodeType::Constant) {
             return false;
+        }
+        if bold {
+            return true;
         }
         // Fanout to several distinct targets: separator (see above).
         let mut targets: Vec<NodeIdx> = graph.neighbors(idx, Direction::Outgoing).collect();
@@ -872,7 +895,7 @@ pub fn try_abstract_auto_cones(graph: &mut CompileGraph, limits: LutLimits) -> u
     for _ in 0..graph.node_bound().max(1) {
         let candidates: FxHashSet<NodeIdx> = graph
             .node_indices()
-            .filter(|idx| candidate(graph, *idx))
+            .filter(|idx| candidate(graph, *idx, bold))
             .collect();
         if candidates.is_empty() {
             break;
@@ -950,7 +973,7 @@ pub fn try_abstract_auto_cones(graph: &mut CompileGraph, limits: LutLimits) -> u
             }
             if touches_port
                 || outputs.is_empty()
-                || outputs.len() > 8
+                || outputs.len() > if bold { 16 } else { 8 }
                 || component.len() < outputs.len() + 2
                 || inputs.iter().any(|idx| outputs.contains(idx))
             {
@@ -1011,42 +1034,63 @@ pub fn try_abstract_auto_cones(graph: &mut CompileGraph, limits: LutLimits) -> u
                     continue;
                 }
             }
-            // Automatic typed cones only guess the Bool partition,
-            // and only with provably-binary boundary sources. Other
-            // partitions (4NumSys etc.) need a marker annotation to
-            // suggest them; guessing partitions for analog inputs
-            // would spend full-enumeration compile time on spec.
-            let typed = if inputs.len() > 2
-                && inputs.len() <= limits.max_inputs
-                && (1usize << inputs.len()) <= limits.max_entries
-                && inputs.iter().all(|idx| {
-                    graph[*idx]
-                        .ty
-                        .is_binary_output(graph[*idx].state.output_strength)
-                }) {
-                Some(
-                    inputs
-                        .iter()
-                        .map(|idx| (*idx, TypedInput::bool()))
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                None
-            };
-            if inputs.is_empty() || (inputs.len() > 2 && typed.is_none()) {
+            // Typed cones: provably-binary Bool sources always.
+            // In the bold phase, also guess Bool for 3-4 analog
+            // inputs (full analog enumeration inside proves or
+            // refutes group invariance, so a wrong guess only
+            // costs compile time), and fall back to a full analog
+            // 3-input table when the entry limit allows 4096.
+            // Other partitions (4NumSys etc.) still need a marker
+            // annotation to suggest them.
+            if inputs.is_empty() {
                 continue;
             }
-            let proof = typed.is_some();
-            if try_abstract_cone_ports(
-                graph,
-                inputs,
-                outputs,
-                Some(component),
-                typed,
-                proof,
-                limits,
-            ) {
-                folded_this_sweep += 1;
+            let binary = inputs.iter().all(|idx| {
+                graph[*idx]
+                    .ty
+                    .is_binary_output(graph[*idx].state.output_strength)
+            });
+            let mut attempts: Vec<(Option<Vec<(NodeIdx, TypedInput)>>, bool)> = Vec::new();
+            if inputs.len() <= 2 {
+                attempts.push((None, false));
+            } else if inputs.len() <= limits.max_inputs
+                && (1usize << inputs.len()) <= limits.max_entries
+                && (binary || (bold && inputs.len() <= 4))
+            {
+                attempts.push((
+                    Some(
+                        inputs
+                            .iter()
+                            .map(|idx| (*idx, TypedInput::bool()))
+                            .collect(),
+                    ),
+                    binary,
+                ));
+                if bold && !binary && inputs.len() == 3 && 4096 <= limits.max_entries {
+                    attempts.push((
+                        Some(
+                            inputs
+                                .iter()
+                                .map(|idx| (*idx, TypedInput::analog()))
+                                .collect(),
+                        ),
+                        false,
+                    ));
+                }
+            }
+            for (typed, proof) in attempts {
+                if try_abstract_cone_ports(
+                    graph,
+                    inputs.clone(),
+                    outputs.clone(),
+                    Some(component.clone()),
+                    typed,
+                    proof,
+                    limits,
+                ) {
+                    folded_this_sweep += 1;
+                    break;
+                }
             }
         }
         replaced += folded_this_sweep;
@@ -1545,5 +1589,50 @@ mod tests {
                 ..Default::default()
             }
         ));
+    }
+    #[test]
+    fn auto_cone_bold_phase_folds_shared_operand() {
+        // One shared a-b stage feeding two identity chains to two
+        // lamps. The conservative phase treats the fanout stage as
+        // a separator and cannot fold the chains alone (too
+        // small); the bold phase merges the consumers into one
+        // component and folds it after enumeration.
+        let mut graph = CompileGraph::default();
+        let mut lever_a = node(NodeType::Lever, NodeState::simple(true));
+        lever_a.is_input = true;
+        let a = graph.add_node(lever_a);
+        let mut lever_b = node(NodeType::Lever, NodeState::simple(false));
+        lever_b.is_input = true;
+        let b = graph.add_node(lever_b);
+        let shared = graph.add_node(comparator(ComparatorMode::Subtract, 15));
+        graph.add_edge(a, shared, CompileLink::default(0));
+        graph.add_edge(b, shared, CompileLink::side(0));
+        for _ in 0..2 {
+            let mut prev = shared;
+            for _ in 0..2 {
+                let identity = graph.add_node(comparator(ComparatorMode::Compare, 15));
+                graph.add_edge(prev, identity, CompileLink::default(0));
+                prev = identity;
+            }
+            let mut lamp = node(NodeType::Lamp, NodeState::simple(true));
+            lamp.is_output = true;
+            let lamp = graph.add_node(lamp);
+            graph.add_edge(prev, lamp, CompileLink::default(0));
+        }
+        assert_eq!(try_abstract_auto_cones(&mut graph, LutLimits::default()), 1);
+        let luts = graph
+            .all_node_weights()
+            .filter(|node| matches!(node.ty, NodeType::AnalogLut2 { .. }))
+            .count();
+        assert_eq!(luts, 2);
+    }
+
+    #[test]
+    fn auto_cone_bold_bool_guess_is_verified_by_enumeration() {
+        // Analog sources feeding an OR cone: the Bool guess is
+        // wrong (OR distinguishes 1 from 15), full enumeration
+        // refutes it, and nothing folds at the default entry cap.
+        let mut graph = bool_or_graph(false, true);
+        assert_eq!(try_abstract_auto_cones(&mut graph, LutLimits::default()), 0);
     }
 }

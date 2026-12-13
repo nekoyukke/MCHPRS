@@ -26,7 +26,7 @@ impl InventoryEntry {
             nbt: self
                 .nbt
                 .as_ref()
-                .map(|data| nbt::Blob::from_reader(&mut Cursor::new(data)).unwrap()),
+                .and_then(|data| nbt::Blob::from_reader(&mut Cursor::new(data)).ok()),
             container_slots: self
                 .container_items
                 .iter()
@@ -42,7 +42,7 @@ impl InventoryEntry {
             count: item_stack.count as i8,
             nbt: item_stack.nbt.clone().map(|blob| {
                 let mut data = Vec::new();
-                blob.to_writer(&mut data).unwrap();
+                let _ = blob.to_writer(&mut data);
                 data
             }),
             container_items: item_stack
@@ -74,13 +74,13 @@ impl SignBlockEntityText {
                 // This is rather inefficient; The NBT library has no way of embedding a serde structure into a Value,
                 // so instead we have to completely encode the structure and then deserialize it back into a Value.
                 let mut data = Vec::new();
-                nbt::to_writer(&mut data, text, None).unwrap();
-                let mut cur = Cursor::new(&data[3..]);
+                let _ = nbt::to_writer(&mut data, text, None);
+                let mut cur = Cursor::new(data.get(3..).unwrap_or(&[]));
                 nbt::Value::from_reader(data[0], &mut cur)
             })
             .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let color = serde_variant::to_variant_name(&self.color).unwrap();
+            .unwrap_or_default();
+        let color = serde_variant::to_variant_name(&self.color).unwrap_or("black");
         let nbt = nbt::Value::Compound(map! {
             "messages" => nbt::Value::List(messages),
             "color" => nbt::Value::String(color.to_owned()),
@@ -88,7 +88,7 @@ impl SignBlockEntityText {
         });
 
         let mut data = Vec::new();
-        nbt.to_writer(&mut data).unwrap();
+        let _ = nbt.to_writer(&mut data);
         data
     }
 
@@ -265,20 +265,20 @@ impl BlockEntity {
 
             let mut blob = nbt::Blob::new();
             for (k, v) in item_compound {
-                blob.insert(k, v.clone()).unwrap();
+                let _ = blob.insert(k, v.clone());
             }
             let mut data = Vec::new();
-            blob.to_writer(&mut data).unwrap();
+            let _ = blob.to_writer(&mut data);
 
             let tag = match item_compound.get("tag") {
                 Some(nbt::Value::Compound(map)) => {
                     let mut blob = nbt::Blob::new();
                     for (k, v) in map {
-                        blob.insert(k, v.clone()).unwrap();
+                        let _ = blob.insert(k, v.clone());
                     }
 
                     let mut data = Vec::new();
-                    blob.to_writer(&mut data).unwrap();
+                    let _ = blob.to_writer(&mut data);
                     Some(data)
                 }
                 _ => None,

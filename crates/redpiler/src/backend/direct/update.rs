@@ -14,7 +14,7 @@ pub(super) fn update_node(
     lut_loop_states: &mut [super::node::LoopState],
     loop_groups: &mut [super::node::LoopGroupState],
     loop_readers: &[Vec<usize>],
-    tick_gen: u32,
+    tick_gen: u64,
     nodes: &mut Nodes,
     node_id: NodeId,
     typed_input: Option<(u8, u8)>,
@@ -183,13 +183,13 @@ pub(super) fn update_node(
                     ) else {
                         continue;
                     };
-                    if !lut_loop_states[reader_id].claim_wakeup(tick_gen.wrapping_add(delay as u32))
+                    if !lut_loop_states[reader_id].claim_wakeup(tick_gen.wrapping_add(delay as u64))
                     {
                         continue;
                     }
                     let reader = nodes.get(reader_index);
                     let next = loop_groups[group_index]
-                        .output_at(reader_offset, tick_gen.wrapping_add(delay as u32));
+                        .output_at(reader_offset, tick_gen.wrapping_add(delay as u64));
                     let priority =
                         lut_loop_states[reader_id].wake_priority(next, nodes[reader].output_power);
                     let node = &mut nodes[reader];

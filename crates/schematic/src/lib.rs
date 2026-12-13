@@ -270,7 +270,7 @@ fn read_block_container(
     let data_name = match version {
         2 => "BlockData",
         3 => "Data",
-        _ => unreachable!(),
+        _ => bail!("unknown schematic version: {}", version),
     };
     let blocks: Vec<u8> = nbt_as!(
         nbt.get(data_name).context("missing block data")?,
@@ -343,7 +343,7 @@ fn read_block_container(
                 val.get("Data").context("block entity missing Data")?,
                 Value::Compound
             ),
-            _ => unreachable!(),
+            _ => bail!("unknown schematic version: {}", version),
         };
         if let Some(parsed) = BlockEntity::from_nbt(id, data) {
             parsed_block_entities.insert(pos, parsed);
@@ -380,22 +380,28 @@ fn load_schematic_sponge(
                 && let Some(offset_x) = metadata.get("WEOffsetX")
             {
                 (
-                    -nbt_as!(offset_x, Value::Int),
-                    -nbt_as!(
+                    nbt_as!(offset_x, Value::Int).saturating_neg(),
+                    nbt_as!(
                         metadata.get("WEOffsetY").context("missing WEOffsetY")?,
                         Value::Int
-                    ),
-                    -nbt_as!(
+                    )
+                    .saturating_neg(),
+                    nbt_as!(
                         metadata.get("WEOffsetZ").context("missing WEOffsetZ")?,
                         Value::Int
-                    ),
+                    )
+                    .saturating_neg(),
                 )
             } else if let Some(offset) = nbt.get("Offset") {
                 let offset_array = nbt_as!(offset, Value::IntArray);
                 if offset_array.len() < 3 {
                     bail!("schematic Offset too short");
                 }
-                (-offset_array[0], -offset_array[1], -offset_array[2])
+                (
+                    offset_array[0].saturating_neg(),
+                    offset_array[1].saturating_neg(),
+                    offset_array[2].saturating_neg(),
+                )
             } else {
                 (0, 0, 0)
             }
@@ -406,12 +412,16 @@ fn load_schematic_sponge(
                 if offset_array.len() < 3 {
                     bail!("schematic Offset too short");
                 }
-                (-offset_array[0], -offset_array[1], -offset_array[2])
+                (
+                    offset_array[0].saturating_neg(),
+                    offset_array[1].saturating_neg(),
+                    offset_array[2].saturating_neg(),
+                )
             } else {
                 (0, 0, 0)
             }
         }
-        _ => unreachable!(),
+        _ => bail!("unknown schematic version: {}", version),
     };
 
     let (data, block_entities) = read_block_container(
@@ -421,7 +431,7 @@ fn load_schematic_sponge(
                 nbt.get("Blocks").context("missing Blocks")?,
                 Value::Compound
             ),
-            _ => unreachable!(),
+            _ => bail!("unknown schematic version: {}", version),
         },
         version,
         size_x,
@@ -481,7 +491,9 @@ struct Schematic {
 }
 
 pub fn save_schematic(path: &Path, clipboard: &WorldEditClipboard) -> Result<()> {
-    fs::create_dir_all(path.parent().unwrap())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
 
     let mut file = File::create(path)?;
     let size_x = clipboard.size_x;
@@ -542,10 +554,9 @@ pub fn save_schematic(path: &Path, clipboard: &WorldEditClipboard) -> Result<()>
     let mut block_entities = Vec::new();
     for (pos, block_entity) in &clipboard.block_entities {
         if let Some(mut blob) = block_entity.to_nbt(false) {
-            let id = blob
-                .content
-                .remove("id")
-                .expect("block entity NBT has an id");
+            let Some(id) = blob.content.remove("id") else {
+                continue;
+            };
             blob.insert("Id", id)?;
             blob.insert("Pos", nbt::Value::IntArray(vec![pos.x, pos.y, pos.z]))?;
             block_entities.push(blob);
@@ -629,6 +640,31 @@ mod tests {
             .map(|(_, line)| line)
             .collect();
         assert_eq!(markers, vec!["in:a:Bool", "out:y:4NumSys"]);
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn random_malformed_schematic_never_panics() {
+        // Random bytes, truncated gzip, and gzip of random bytes:
+        // load must error, never panic.
+        let path = std::env::temp_dir().join("mchprs_malformed_schem_test.schem");
+        let mut state = 0x1357_9bdf_2468_ace0u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..2_000 {
+            let len = (next() % 512) as usize;
+            let mut data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if round % 3 == 0 && data.len() > 2 {
+                // Gzip magic so the decoder path is exercised.
+                data[0] = 0x1f;
+                data[1] = 0x8b;
+            }
+            std::fs::write(&path, &data).unwrap();
+            let _ = load_schematic(&path);
+        }
         let _ = std::fs::remove_file(path);
     }
 }

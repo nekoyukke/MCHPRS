@@ -2331,4 +2331,62 @@ mod tests {
         }))
         .unwrap();
     }
+    #[test]
+    fn random_malformed_ril_never_panics() {
+        // Deterministic xorshift over RIL-ish fragments: parse
+        // must return Ok or Err, never panic (player/schematic
+        // reachable paths feed this parser).
+        let fragments = [
+            "circuit",
+            "{",
+            "}",
+            "%0",
+            "=",
+            "analog_lut1",
+            "loop_memory",
+            "typed_lut",
+            "[",
+            "]",
+            ",",
+            "999999999999",
+            "port",
+            "in:a:Bool",
+            "\"str\"",
+            "@test",
+            "comparator",
+            "subtract",
+            "none",
+            "true",
+            "delay",
+            "sampled",
+            "staged",
+            "contrib",
+            "table",
+            "inputs",
+            ":",
+            "(",
+            ")",
+            "note_block",
+            "harp",
+            "lever",
+            "lamp",
+            "#x\n",
+        ];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 24) as usize;
+            let mut src = String::new();
+            for _ in 0..len {
+                src.push_str(fragments[(next() as usize) % fragments.len()]);
+                src.push(' ');
+            }
+            let _ = RILModule::parse_from_string(&src);
+        }
+    }
 }
