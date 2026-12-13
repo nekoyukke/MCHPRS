@@ -8,6 +8,15 @@
 > in Redpiler: replacing subcircuits by lookup tables / formulas based on
 > their behavior, not their exact shape. The original README follows below.
 
+## ダウンロード（実行ファイル）
+
+ビルド済みバイナリは [Releases](https://github.com/nekoyukke/MCHPRS/releases)
+の preview ビルドにあります。Windows は
+`mchprs-x86_64-pc-windows-msvc.zip`（中身は `mchprs.exe`）を展開し、
+適当なフォルダで実行してください。初回起動で `Config.toml` が生成され、
+既定で `0.0.0.0:25565` で待ち受けます。Minecraft 1.21.8 クライアントで
+`localhost:25565` に接続できます（オフラインログイン可）。
+
 ## なぜ
 
 Redpiler の最適化は部品グラフの局所整理が中心で、形が少し変わると
