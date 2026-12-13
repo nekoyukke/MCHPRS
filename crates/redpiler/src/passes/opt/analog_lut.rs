@@ -181,9 +181,11 @@ fn try_fold_source(graph: &mut CompileGraph, source: NodeIdx) -> usize {
 
     // Feedback into the source, or a chain into another candidate, would
     // lose connections when the candidates are removed. Skip conservatively.
+    let candidate_set: std::collections::HashSet<usize> =
+        candidates.iter().map(|cand| cand.idx.index()).collect();
     for cand in &candidates {
         for (target, _, _) in &cand.outputs {
-            if *target == source || candidates.iter().any(|other| other.idx == *target) {
+            if *target == source || candidate_set.contains(&target.index()) {
                 return 0;
             }
         }
@@ -199,16 +201,18 @@ fn try_fold_source(graph: &mut CompileGraph, source: NodeIdx) -> usize {
         }
     }
 
-    // Group contributions by (sink, link type).
+    // Group contributions by (sink, link type), preserving first
+    // appearance order for determinism.
     let mut groups: Vec<SinkGroup> = Vec::new();
+    let mut group_index: std::collections::HashMap<(usize, bool), usize> =
+        std::collections::HashMap::new();
     for cand in &candidates {
         for (target, ty, output_weight) in &cand.outputs {
-            if let Some(group) = groups
-                .iter_mut()
-                .find(|(t, group_ty, _)| t == target && group_ty == ty)
-            {
-                group.2.push((cand.input_weight, *output_weight));
+            let key = (target.index(), *ty == LinkType::Side);
+            if let Some(&index) = group_index.get(&key) {
+                groups[index].2.push((cand.input_weight, *output_weight));
             } else {
+                group_index.insert(key, groups.len());
                 groups.push((*target, *ty, vec![(cand.input_weight, *output_weight)]));
             }
         }
@@ -295,7 +299,9 @@ fn lut1_info(graph: &CompileGraph, idx: NodeIdx) -> Option<Lut1Info> {
     let table = *table;
     let contributions = stage.contributions;
     let base = stage.base;
-    if !node.is_removable() {
+    // Merging trusts both table and stages; refuse a node where
+    // they disagree instead of inventing a floor from table[0].
+    if !node.is_removable() || !node.ty.lut_invariant_ok() {
         return None;
     }
     let mut incoming = graph.edges(idx, Direction::Incoming);
@@ -328,8 +334,28 @@ fn try_merge_lut_pair(graph: &mut CompileGraph) -> bool {
         .node_indices()
         .filter_map(|idx| lut1_info(graph, idx))
         .collect();
-    for (i, first) in infos.iter().enumerate() {
-        for second in &infos[i + 1..] {
+    // Group by (target, link type) first: only LUTs in one group can
+    // merge, so the pair scan is not quadratic in the LUT count.
+    let mut groups: std::collections::HashMap<(usize, bool), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, info) in infos.iter().enumerate() {
+        groups
+            .entry((info.target.index(), info.target_link.ty == LinkType::Side))
+            .or_default()
+            .push(i);
+    }
+    let pairs: Vec<(usize, usize)> = groups
+        .values()
+        .flat_map(|group| {
+            group.iter().enumerate().flat_map(move |(i, &first)| {
+                group[i + 1..].iter().map(move |&second| (first, second))
+            })
+        })
+        .collect();
+    for (first_i, second_i) in pairs {
+        let first = &infos[first_i];
+        let second = &infos[second_i];
+        {
             if first.target != second.target
                 || first.target_link.ty != second.target_link.ty
                 || first.source == second.source
@@ -346,10 +372,8 @@ fn try_merge_lut_pair(graph: &mut CompileGraph) -> bool {
             let contributions_b = second
                 .contributions
                 .map(|c| decay(c, second.target_link.ss));
-            let base = decay(first.base.max(first.table[0]), first.target_link.ss).max(decay(
-                second.base.max(second.table[0]),
-                second.target_link.ss,
-            ));
+            let base = decay(first.base, first.target_link.ss)
+                .max(decay(second.base, second.target_link.ss));
             let mut table = Box::new([0u8; 256]);
             for a in 0..16 {
                 for b in 0..16 {
@@ -404,7 +428,7 @@ fn try_compose_chain(graph: &mut CompileGraph) -> bool {
         else {
             continue;
         };
-        if !b_node.is_removable() || b_stages.is_empty() {
+        if !b_node.is_removable() || b_stages.is_empty() || !b_node.ty.lut_invariant_ok() {
             continue;
         }
         let b_table = *b_table;
@@ -447,7 +471,7 @@ fn try_compose_chain(graph: &mut CompileGraph) -> bool {
 
         // B's stages with the A->B link decay folded into the first.
         let mut tail_stages = b_stages;
-        tail_stages[0].decay = tail_stages[0].decay.saturating_add(decay);
+        tail_stages[0].decay = tail_stages[0].decay.saturating_add(decay).min(15);
 
         let composed = match &graph[a_idx].ty {
             NodeType::AnalogLut1 {
@@ -455,15 +479,18 @@ fn try_compose_chain(graph: &mut CompileGraph) -> bool {
                 stages: a_stages,
                 delay: a_delay,
                 sampled: false,
-            } if !a_stages.is_empty() => {
+            } if !a_stages.is_empty() && graph[a_idx].ty.lut_invariant_ok() => {
                 let table: [u8; 16] =
                     core::array::from_fn(|x| b_table[a_table[x].saturating_sub(decay) as usize]);
+                let Some(delay) = a_delay.checked_add(b_delay) else {
+                    continue;
+                };
                 let mut stages = a_stages.clone();
                 stages.extend(tail_stages);
                 NodeType::AnalogLut1 {
                     table,
                     stages,
-                    delay: a_delay.saturating_add(b_delay),
+                    delay,
                     sampled: false,
                 }
             }
@@ -472,17 +499,20 @@ fn try_compose_chain(graph: &mut CompileGraph) -> bool {
                 stages: a_stages,
                 delay: a_delay,
                 sampled: false,
-            } if !a_stages.is_empty() => {
+            } if !a_stages.is_empty() && graph[a_idx].ty.lut_invariant_ok() => {
                 let mut table = Box::new([0u8; 256]);
                 for (i, entry) in table.iter_mut().enumerate() {
                     *entry = b_table[a_table[i].saturating_sub(decay) as usize];
                 }
+                let Some(delay) = a_delay.checked_add(b_delay) else {
+                    continue;
+                };
                 let mut stages = a_stages.clone();
                 stages.extend(tail_stages.into_iter().map(Lut2Stage::Lut1));
                 NodeType::AnalogLut2 {
                     table,
                     stages,
-                    delay: a_delay.saturating_add(b_delay),
+                    delay,
                     sampled: false,
                 }
             }

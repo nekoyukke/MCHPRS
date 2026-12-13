@@ -47,7 +47,11 @@ fn compile_node(
         let weight = edge.weight();
         let distance = weight.ss;
         let source = edge.source();
-        let ss = graph[source].state.output_strength.saturating_sub(distance);
+        let ss = graph[source]
+            .state
+            .output_strength
+            .min(15)
+            .saturating_sub(distance);
         match weight.ty {
             LinkType::Default => {
                 if default_input_count >= MAX_INPUTS {
@@ -79,13 +83,38 @@ fn compile_node(
     side_inputs.ss_counts[0] += (MAX_INPUTS - side_input_count) as u8;
 
     use crate::compile_graph::NodeType as CNodeType;
+    // Group forward links by target type for update locality, but
+    // with an explicit rank: grouping through a hash map made the
+    // update (and thus tick scheduling) order vary between runs.
+    fn target_rank(ty: &CNodeType) -> u8 {
+        match ty {
+            CNodeType::Repeater { .. } => 0,
+            CNodeType::Torch => 1,
+            CNodeType::Comparator { .. } => 2,
+            CNodeType::Lamp => 3,
+            CNodeType::Button => 4,
+            CNodeType::Lever => 5,
+            CNodeType::PressurePlate => 6,
+            CNodeType::Trapdoor => 7,
+            CNodeType::Wire => 8,
+            CNodeType::Constant => 9,
+            CNodeType::NoteBlock { .. } => 10,
+            CNodeType::AnalogLut1 { .. } => 11,
+            CNodeType::AnalogLut2 { .. } => 12,
+            CNodeType::LoopMemory { .. } => 13,
+        }
+    }
     let fwd_link_range = if node.ty != CNodeType::Constant {
         let new_links = graph
             .edges(node_idx, Direction::Outgoing)
-            .sorted_by_key(|edge| nodes_map[&edge.target()])
-            .into_group_map_by(|edge| std::mem::discriminant(&graph[edge.target()].ty))
-            .into_values()
-            .flatten()
+            .sorted_by_key(|edge| {
+                (
+                    target_rank(&graph[edge.target()].ty),
+                    nodes_map[&edge.target()],
+                    edge.weight().ty == LinkType::Side,
+                    edge.weight().ss,
+                )
+            })
             .map(|edge| unsafe {
                 let idx = edge.target();
                 let idx = nodes_map[&idx];
@@ -117,7 +146,7 @@ fn compile_node(
             facing_diode,
         } => NodeType::Comparator {
             mode: *mode,
-            far_input: far_input.map(|value| NonMaxU8::new(value).unwrap()),
+            far_input: far_input.map(|value| NonMaxU8::new(value.min(15)).unwrap()),
             facing_diode: *facing_diode,
         },
         CNodeType::Lamp => NodeType::Lamp,
@@ -155,7 +184,7 @@ fn compile_node(
                 default_input_power,
             ));
             NodeType::AnalogLut1 {
-                lut_id: lut_id.try_into().expect("too many LUT nodes"),
+                lut_id: lut_id as u32,
             }
         }
         CNodeType::AnalogLut2 {
@@ -174,7 +203,7 @@ fn compile_node(
                 side_input_power,
             ));
             NodeType::AnalogLut2 {
-                lut_id: lut_id.try_into().expect("too many LUT nodes"),
+                lut_id: lut_id as u32,
             }
         }
         CNodeType::LoopMemory {
@@ -230,7 +259,7 @@ fn compile_node(
                 group & 0x4000_0000 != 0 || *read_normal_priority,
             ));
             NodeType::LoopMemory {
-                loop_id: loop_id.try_into().expect("too many loop memory nodes"),
+                loop_id: loop_id as u32,
             }
         }
     };
@@ -241,7 +270,7 @@ fn compile_node(
         side_inputs,
         fwd_link_range,
         powered: node.state.powered,
-        output_power: node.state.output_strength,
+        output_power: node.state.output_strength.min(15),
         locked: node.state.repeater_locked,
         pending_tick: false,
         changed: false,
@@ -294,12 +323,70 @@ pub fn compile(
         })
         .collect();
     backend.nodes = Nodes::new(nodes);
+    backend.lut_states.loop_readers = vec![Vec::new(); backend.lut_states.loop_groups.len()];
+    for (loop_id, state) in backend.lut_states.loops.iter().enumerate() {
+        if !state.is_write() {
+            backend.lut_states.loop_readers[state.group].push(loop_id);
+        }
+    }
 
-    // Loop memory read ports wake at their next run boundary.
+    // LUT nodes whose declared output disagrees with the seeded
+    // internal state (hand-written RIL, a pass bug) get a correction
+    // tick next generation instead of staying wrong forever while
+    // the input is static.
+    for index in 0..backend.nodes.inner().len() {
+        let node_id = backend.nodes.get(index);
+        let node = &backend.nodes[node_id];
+        let internal = match node.ty {
+            NodeType::AnalogLut1 { lut_id } => {
+                Some(backend.lut_states.lut1[lut_id as usize].output())
+            }
+            NodeType::AnalogLut2 { lut_id } => {
+                Some(backend.lut_states.lut2[lut_id as usize].output())
+            }
+            _ => None,
+        };
+        if let Some(internal) = internal
+            && internal != node.output_power
+        {
+            let priority = if internal < node.output_power {
+                mchprs_world::TickPriority::Higher
+            } else {
+                mchprs_world::TickPriority::High
+            };
+            // Record it in the LUT's entry book so it exposes the
+            // internal output without consuming a threshold batch
+            // scheduled later in the same interval.
+            match backend.nodes[node_id].ty {
+                NodeType::AnalogLut1 { lut_id } => {
+                    backend.lut_states.lut1[lut_id as usize].note_correction_tick(priority)
+                }
+                NodeType::AnalogLut2 { lut_id } => {
+                    backend.lut_states.lut2[lut_id as usize].note_correction_tick(priority)
+                }
+                _ => {}
+            }
+            backend.scheduler.schedule_tick(node_id, 1, priority);
+            backend.nodes[node_id].pending_tick = true;
+        }
+    }
+
+    // Loop memory read ports wake at their next run boundary. A
+    // declared output that disagrees with the tape (hand-written
+    // RIL) wakes next tick to repair itself even if the pattern is
+    // constant.
     for loop_id in 0..backend.lut_states.loops.len() {
         let loop_state = &backend.lut_states.loops[loop_id];
         let group = &backend.lut_states.loop_groups[loop_state.group];
-        if let Some((delay, priority)) = loop_state.next_wakeup(group, 0)
+        let node_id = backend.nodes.get(loop_state.node_index);
+        let declared = backend.nodes[node_id].output_power;
+        let actual = group.output_at(loop_state.offset, 0);
+        let wakeup = if !loop_state.is_write() && declared != actual {
+            Some((1, loop_state.wake_priority(actual, declared)))
+        } else {
+            loop_state.next_wakeup(group, 0)
+        };
+        if let Some((delay, priority)) = wakeup
             && backend.lut_states.loops[loop_id].claim_wakeup(delay as u32)
         {
             let node_id = backend
@@ -359,18 +446,32 @@ pub fn compile(
         }
     }
 
-    // Schedule backend ticks
+    // Schedule backend ticks. The scheduler queue is 16 deep, so a
+    // saved delay outside 1..=15 would wrap and fire early (or be
+    // lost); clamp corrupt/out-of-range values instead.
     for entry in ticks {
         if let Some(node) = backend.pos_map.get(&entry.pos) {
+            let delay = (entry.ticks_left as usize).clamp(1, 15);
+            match backend.nodes[*node].ty {
+                NodeType::AnalogLut1 { lut_id } => backend.lut_states.lut1[lut_id as usize]
+                    .note_external_tick(delay as u32, entry.tick_priority),
+                NodeType::AnalogLut2 { lut_id } => backend.lut_states.lut2[lut_id as usize]
+                    .note_external_tick(delay as u32, entry.tick_priority),
+                _ => {}
+            }
             backend
                 .scheduler
-                .schedule_tick(*node, entry.ticks_left as usize, entry.tick_priority);
+                .schedule_tick(*node, delay, entry.tick_priority);
             backend.nodes[*node].pending_tick = true;
         }
     }
 
-    // Dot file output
-    if options.export_dot_graph {
-        std::fs::write("backend_graph.dot", format!("{}", backend)).unwrap();
+    // Dot file output. Only reachable through the API/rilc now (the
+    // player-facing flag was removed); a write failure must not
+    // panic the compile thread.
+    if options.export_dot_graph
+        && let Err(err) = std::fs::write("backend_graph.dot", format!("{}", backend))
+    {
+        tracing::warn!("failed to write backend_graph.dot: {err}");
     }
 }

@@ -1,8 +1,9 @@
 use crate::analog_formula::AnalogFormula;
 use crate::compile_graph::{
     CompileGraph, CompileLink, CompileNode, Direction, EdgeRef, LinkType, LoopWriteMode, Lut1Stage,
-    Lut2Stage, NodeIdx, NodeState, NodeType,
+    Lut2Stage, NodeIdx, NodeState, NodeType, PortAnnotation,
 };
+use crate::signal_type::SignalType;
 use crate::string_replacer::StringReplacer;
 use crate::CompilerOptions;
 use indexmap::IndexMap;
@@ -206,6 +207,15 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
             delay,
             sampled,
         } => {
+            // Normalize invariant-violating hand-built nodes so the
+            // dump at least parses back: no stages means sampled,
+            // and staged delay is the stage count.
+            let sampled = &(*sampled || stages.is_empty());
+            let delay = &if *sampled {
+                (*delay).max(1)
+            } else {
+                stages.len() as u8
+            };
             let simple = *delay == 1
                 && !sampled
                 && stages.len() == 1
@@ -237,6 +247,12 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
             delay,
             sampled,
         } => {
+            let sampled = &(*sampled || stages.is_empty());
+            let delay = &if *sampled {
+                (*delay).max(1)
+            } else {
+                stages.len() as u8
+            };
             let simple = *delay == 1 && !sampled && stages.len() == 1;
             write!(f, "analog_lut2 {}, ", node.state.output_strength)?;
             if !simple {
@@ -340,12 +356,57 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
     Ok(())
 }
 
+fn dump_string(f: &mut impl fmt::Write, value: &str) -> fmt::Result {
+    write!(f, "\"")?;
+    for c in value.chars() {
+        if c == '"' || c == '\\' {
+            write!(f, "\\")?;
+        }
+        write!(f, "{c}")?;
+    }
+    write!(f, "\"")
+}
+
 pub fn dump_graph(f: &mut impl fmt::Write, graph: &CompileGraph, name: &str) -> fmt::Result {
     writeln!(f, "circuit @{} {{", name)?;
     for node_idx in graph.node_indices() {
         let ctx = FmtContext { graph, node_idx };
         dump_node(f, &ctx)?;
         writeln!(f)?;
+    }
+    // Port annotations round-trip as `port` lines carrying the
+    // full type definition, so a dump fed back in reproduces cone
+    // abstraction boundaries (custom types included).
+    for node_idx in graph.node_indices() {
+        let node = &graph[node_idx];
+        if let Some(port) = &node.annotations.port {
+            write!(f, "  port ")?;
+            dump_string(
+                f,
+                &node
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| node_idx.index().to_string()),
+            )?;
+            write!(f, " ")?;
+            dump_string(f, if port.is_input { "in" } else { "out" })?;
+            write!(f, " ")?;
+            dump_string(f, &port.name)?;
+            write!(f, " ")?;
+            dump_string(f, &port.type_name)?;
+            write!(f, " ")?;
+            dump_string(f, &port.signal_type.to_definition())?;
+            write!(f, " ")?;
+            dump_string(
+                f,
+                match port.verified {
+                    Some(true) => "verified",
+                    Some(false) => "unverified",
+                    None => "unknown",
+                },
+            )?;
+            writeln!(f)?;
+        }
     }
     write!(f, "}}")
 }
@@ -422,6 +483,7 @@ enum TokenType {
     AnalogFormula(AnalogFormula),
     Contrib,
     Table,
+    Port,
     Delay,
     Sampled,
     Staged,
@@ -516,6 +578,7 @@ impl TokenType {
             AnalogFormula(_) => "analog formula",
             Contrib => "contrib keyword",
             Table => "table keyword",
+            Port => "port keyword",
             Bool(_) => "boolean",
             Int(_) => "int",
             String(_) => "string",
@@ -652,8 +715,15 @@ impl<'a> Lexer<'a> {
                 self.src_iter.next();
                 break;
             }
-            str.push(c);
             self.src_iter.next();
+            if c == '\\' {
+                if let Some(&(_, escaped)) = self.src_iter.peek() {
+                    str.push(escaped);
+                    self.src_iter.next();
+                }
+            } else {
+                str.push(c);
+            }
         }
         str
     }
@@ -718,6 +788,7 @@ impl<'a> Lexer<'a> {
             "analog_lut2" => TokenType::ComponentType(ComponentType::AnalogLut2),
             "loop_memory" => TokenType::ComponentType(ComponentType::LoopMemory),
             "contrib" => TokenType::Contrib,
+            "port" => TokenType::Port,
             "table" => TokenType::Table,
             "delay" => TokenType::Delay,
             "sampled" => TokenType::Sampled,
@@ -784,6 +855,9 @@ pub struct RILModule {
 
 impl RILModule {
     pub fn parse_from_string(src: &str) -> RILParserResult<Self> {
+        if src.len() > 16 * 1024 * 1024 {
+            return Err(RILParserError::new(0, "RIL input too large"));
+        }
         let tokens = Lexer::lex(src)?;
         Parser::parse(tokens)
     }
@@ -809,6 +883,16 @@ impl RILModule {
                 let from = name_map[&input.value];
                 graph.add_edge(from, to, input.link);
             }
+        }
+        for port in &circuit.ports {
+            let idx = name_map[&port.component];
+            let node = &mut graph[idx];
+            if port.annotation.is_input {
+                node.is_input = true;
+            } else {
+                node.is_output = true;
+            }
+            node.annotations.port = Some(port.annotation.clone());
         }
         graph
     }
@@ -873,6 +957,14 @@ impl RILModule {
             };
             let expected = &circuit.components[*expected_idx];
             if expected.node_ty != node.ty || expected.node_state != node.state {
+                return false;
+            }
+            let expected_port = circuit
+                .ports
+                .iter()
+                .find(|port| port.component == expected.name)
+                .map(|port| &port.annotation);
+            if expected_port != node.annotations.port.as_ref() {
                 return false;
             }
             // We do it this way instead of searching for matching edges because we need to be able to count duplicates.
@@ -942,7 +1034,12 @@ impl Parser {
                         .globals
                         .insert(circuit.name.clone(), ast::Global::Circuit(circuit));
                 }
-                TokenType::BackendCircuit => todo!("backend circuit parsing"),
+                TokenType::BackendCircuit => {
+                    return Err(RILParserError::new(
+                        keyword_token.pos,
+                        "backend circuit parsing is not supported",
+                    ));
+                }
                 TokenType::Test => parser.parse_test()?,
                 TokenType::TestArgs => parser.parse_test_args()?,
                 _ => unreachable!(),
@@ -963,27 +1060,111 @@ impl Parser {
         self.expect_token(&[TokenType::LeftCurlyBrace])?;
 
         let mut components = Vec::new();
+        let mut ports = Vec::new();
 
         let src_end = loop {
             let value_or_brace = self.expect_token_with(
-                |token| matches!(token.ty, TokenType::Value(_) | TokenType::RightCurlyBrace),
+                |token| {
+                    matches!(
+                        token.ty,
+                        TokenType::Value(_) | TokenType::Port | TokenType::RightCurlyBrace
+                    )
+                },
                 &[
                     TokenType::Value(Default::default()),
+                    TokenType::Port,
                     TokenType::RightCurlyBrace,
                 ],
             )?;
             if value_or_brace.ty == TokenType::RightCurlyBrace {
                 break value_or_brace.pos + 1;
+            } else if value_or_brace.ty == TokenType::Port {
+                ports.push(self.parse_port(value_or_brace.pos)?);
             } else {
                 components.push(self.parse_component(value_or_brace)?);
             }
         };
 
+        // Reject duplicate component names and inputs referring to
+        // unknown components here, instead of panicking (or silently
+        // rewiring) when the graph is built.
+        let mut names = std::collections::HashSet::new();
+        for component in &components {
+            if !names.insert(component.name.as_str()) {
+                return Err(RILParserError::new(
+                    src_begin,
+                    format!("duplicate component name: {}", component.name),
+                ));
+            }
+        }
+        for component in &components {
+            for input in &component.inputs {
+                if !names.contains(input.value.as_str()) {
+                    return Err(RILParserError::new(
+                        src_begin,
+                        format!("unknown component in input list: {}", input.value),
+                    ));
+                }
+            }
+        }
+        let mut port_components = std::collections::HashSet::new();
+        let mut port_names = std::collections::HashSet::new();
+        for port in &ports {
+            if !names.contains(port.component.as_str())
+                || !port_components.insert(port.component.as_str())
+                || !port_names.insert(port.annotation.name.as_str())
+            {
+                return Err(RILParserError::new(
+                    src_begin,
+                    "port line refers to unknown/duplicate component or duplicate port name",
+                ));
+            }
+        }
+
         Ok(ast::Circuit {
             name,
             components,
+            ports,
             src_begin,
             src_end,
+        })
+    }
+
+    fn parse_port(&mut self, pos: usize) -> RILParserResult<ast::Port> {
+        let (_, component) = self.expect_string()?;
+        let (_, direction) = self.expect_string()?;
+        let is_input = match direction.as_str() {
+            "in" => true,
+            "out" => false,
+            _ => return Err(RILParserError::new(pos, "port direction must be in/out")),
+        };
+        let (_, name) = self.expect_string()?;
+        let (_, type_name) = self.expect_string()?;
+        let (_, definition) = self.expect_string()?;
+        let signal_type = SignalType::parse(&definition)
+            .map_err(|err| RILParserError::new(pos, err.to_string()))?;
+        if signal_type.name != type_name {
+            return Err(RILParserError::new(
+                pos,
+                "port type name does not match its definition",
+            ));
+        }
+        let (_, verified) = self.expect_string()?;
+        let verified = match verified.as_str() {
+            "verified" => Some(true),
+            "unverified" => Some(false),
+            "unknown" => None,
+            _ => return Err(RILParserError::new(pos, "unknown port verified state")),
+        };
+        Ok(ast::Port {
+            component,
+            annotation: PortAnnotation {
+                name,
+                is_input,
+                type_name,
+                signal_type,
+                verified,
+            },
         })
     }
 
@@ -1077,27 +1258,33 @@ impl Parser {
                 }
             }
             ComponentType::Wire => {
-                let (_, ss) = self.expect_int()?;
+                let ss = self.expect_ss()?;
                 self.expect_token(&[TokenType::Comma])?;
                 let inputs = self.parse_input_list(LinkType::Default)?;
                 ast::Component {
                     name,
                     inputs,
-                    node_state: NodeState::ss(ss as u8),
+                    node_state: NodeState::ss(ss),
                     node_ty: component_ty.simple_node_type(),
                 }
             }
             ComponentType::Constant => {
-                let (_, ss) = self.expect_int()?;
+                let ss = self.expect_ss()?;
                 ast::Component {
                     name,
                     inputs: Vec::new(),
-                    node_state: NodeState::ss(ss as u8),
+                    node_state: NodeState::ss(ss),
                     node_ty: component_ty.simple_node_type(),
                 }
             }
             ComponentType::NoteBlock => {
-                let (_, note) = self.expect_int()?;
+                let (note_token, note) = self.expect_int()?;
+                if note > 24 {
+                    return Err(RILParserError::new(
+                        note_token.pos,
+                        "note must be at most 24",
+                    ));
+                }
                 self.expect_token(&[TokenType::Comma])?;
                 let instrument = self
                     .expect_token_with(
@@ -1183,18 +1370,25 @@ impl Parser {
                         }
                     }
                 }
+                let node_ty = NodeType::AnalogLut1 {
+                    table,
+                    stages,
+                    delay,
+                    sampled,
+                };
+                if !node_ty.lut_invariant_ok() {
+                    return Err(RILParserError::new(
+                        self.tokens.peek().map(|token| token.pos).unwrap_or(0),
+                        "analog_lut1 table does not match its stages/delay",
+                    ));
+                }
                 self.expect_token(&[TokenType::Comma])?;
                 let inputs = self.parse_input_list(LinkType::Default)?;
                 ast::Component {
                     name,
                     inputs,
                     node_state: NodeState::comparator(output_strength > 0, output_strength),
-                    node_ty: NodeType::AnalogLut1 {
-                        table,
-                        stages,
-                        delay,
-                        sampled,
-                    },
+                    node_ty,
                 }
             }
             ComponentType::AnalogLut2 => {
@@ -1218,7 +1412,10 @@ impl Parser {
                     |token| {
                         matches!(
                             token.ty,
-                            TokenType::AnalogFormula(_) | TokenType::Contrib | TokenType::Table
+                            TokenType::AnalogFormula(_)
+                                | TokenType::Contrib
+                                | TokenType::Table
+                                | TokenType::Int(_)
                         )
                     },
                     &[TokenType::Contrib],
@@ -1263,11 +1460,49 @@ impl Parser {
                         }
                         (
                             table,
-                            vec![Lut2Stage::Contributions {
-                                base,
-                                contributions_a,
-                                contributions_b,
-                            }],
+                            if sampled {
+                                Vec::new()
+                            } else {
+                                vec![Lut2Stage::Contributions {
+                                    base,
+                                    contributions_a,
+                                    contributions_b,
+                                }]
+                            },
+                        )
+                    }
+                    TokenType::Int(base) => {
+                        // First stage is a one-input layer (dumped
+                        // when a Lut2's first stage is Lut1): output
+                        // depends on `a` only.
+                        if base > 15 {
+                            return Err(RILParserError::new(
+                                kind.pos,
+                                "signal strength must be at most 15",
+                            ));
+                        }
+                        self.expect_token(&[TokenType::Comma])?;
+                        let decay = self.expect_ss()?;
+                        self.expect_token(&[TokenType::Comma])?;
+                        let contributions = self.parse_ss_list::<15>()?;
+                        let stage = Lut1Stage {
+                            base: base as u8,
+                            contributions,
+                            decay,
+                        };
+                        let mut table = Box::new([0u8; 256]);
+                        for a in 0..16 {
+                            for b in 0..16 {
+                                table[a * 16 + b] = stage.eval(a as u8);
+                            }
+                        }
+                        (
+                            table,
+                            if sampled {
+                                Vec::new()
+                            } else {
+                                vec![Lut2Stage::Lut1(stage)]
+                            },
                         )
                     }
                     _ => unreachable!(),
@@ -1293,6 +1528,18 @@ impl Parser {
                         stages.push(Lut2Stage::Lut1(stage));
                     }
                 }
+                let node_ty = NodeType::AnalogLut2 {
+                    table,
+                    stages,
+                    delay,
+                    sampled,
+                };
+                if !node_ty.lut_invariant_ok() {
+                    return Err(RILParserError::new(
+                        self.tokens.peek().map(|token| token.pos).unwrap_or(0),
+                        "analog_lut2 table does not match its stages/delay",
+                    ));
+                }
                 self.expect_token(&[TokenType::Comma])?;
                 let mut inputs = self.parse_input_list(LinkType::Default)?;
                 self.expect_token(&[TokenType::Comma])?;
@@ -1301,22 +1548,29 @@ impl Parser {
                     name,
                     inputs,
                     node_state: NodeState::comparator(output_strength > 0, output_strength),
-                    node_ty: NodeType::AnalogLut2 {
-                        table,
-                        stages,
-                        delay,
-                        sampled,
-                    },
+                    node_ty,
                 }
             }
             ComponentType::LoopMemory => {
                 let output_strength = self.expect_ss()?;
                 self.expect_token(&[TokenType::Comma])?;
-                let (_, offset) = self.expect_int()?;
+                let (offset_token, offset) = self.expect_int()?;
+                if offset > 65_535 {
+                    return Err(RILParserError::new(
+                        offset_token.pos,
+                        "loop memory offset too large",
+                    ));
+                }
                 self.expect_token(&[TokenType::Comma])?;
                 self.expect_token(&[TokenType::LeftBracket])?;
                 let mut slots = Vec::new();
                 loop {
+                    if slots.len() >= 65_536 {
+                        return Err(RILParserError::new(
+                            self.tokens.peek().map(|token| token.pos).unwrap_or(0),
+                            "loop memory period too large",
+                        ));
+                    }
                     let (token, value) = self.expect_int()?;
                     if value > 15 {
                         return Err(RILParserError::new(
@@ -1360,8 +1614,10 @@ impl Parser {
                         self.expect_token(&[TokenType::None])?;
                         None
                     } else {
-                        let (_, write_offset) = self.expect_int()?;
-                        Some(u16::try_from(write_offset).unwrap_or(u16::MAX))
+                        let (token, write_offset) = self.expect_int()?;
+                        Some(u16::try_from(write_offset).map_err(|_| {
+                            RILParserError::new(token.pos, "loop memory write offset too large")
+                        })?)
                     };
                     self.expect_token(&[TokenType::Comma])?;
                     // Optional write mode code before the input
@@ -1433,7 +1689,7 @@ impl Parser {
                     node_state: NodeState::comparator(output_strength > 0, output_strength),
                     node_ty: NodeType::LoopMemory {
                         slots: slots.into_boxed_slice(),
-                        offset: u16::try_from(offset).unwrap_or(u16::MAX),
+                        offset: offset as u16,
                         group,
                         write_offset,
                         transform,
@@ -1475,7 +1731,14 @@ impl Parser {
         if token.ty == TokenType::None {
             Ok(None)
         } else {
-            Ok(Some(token.ty.unwrap_int() as u8))
+            let value = token.ty.unwrap_int();
+            if value > 15 {
+                return Err(RILParserError::new(
+                    token.pos,
+                    "far input strength must be at most 15",
+                ));
+            }
+            Ok(Some(value as u8))
         }
     }
 
@@ -1494,7 +1757,7 @@ impl Parser {
             TokenType::Comma => {
                 let (_, args) = self.expect_string()?;
                 self.expect_token(&[TokenType::RightParens])?;
-                Some(CompilerOptions::parse(&args))
+                Some(CompilerOptions::parse_trusted(&args))
             }
             _ => unreachable!(),
         };
@@ -1505,7 +1768,12 @@ impl Parser {
                 let circuit = self.parse_circuit(result_ty.pos)?;
                 (circuit.name.clone(), ast::TestResult::Circuit(circuit))
             }
-            TokenType::BackendCircuit => todo!("backend circuit parsing"),
+            TokenType::BackendCircuit => {
+                return Err(RILParserError::new(
+                    result_ty.pos,
+                    "backend circuit parsing is not supported",
+                ));
+            }
             _ => unreachable!(),
         };
 
@@ -1523,7 +1791,7 @@ impl Parser {
 
     fn parse_test_args(&mut self) -> RILParserResult<()> {
         let (_, args) = self.expect_string()?;
-        let args = CompilerOptions::parse(&args);
+        let args = CompilerOptions::parse_trusted(&args);
         self.module.test_args = Some(ast::TestArgs { args });
         Ok(())
     }
@@ -1536,7 +1804,13 @@ impl Parser {
     ) -> RILParserResult<()> {
         let value = value_token.ty.unwrap_value();
         self.expect_token(&[TokenType::Colon])?;
-        let (_, ss) = self.expect_int()?;
+        let (ss_token, ss) = self.expect_int()?;
+        if ss > 14 {
+            return Err(RILParserError::new(
+                ss_token.pos,
+                "link weight must be at most 14",
+            ));
+        }
         let link = CompileLink::new(ty, ss as u8);
         inputs.push(ast::Input { link, value });
         Ok(())
@@ -1676,7 +1950,7 @@ impl Parser {
 
 pub mod ast {
     use crate::{
-        compile_graph::{CompileLink, NodeState, NodeType},
+        compile_graph::{CompileLink, NodeState, NodeType, PortAnnotation},
         CompilerOptions,
     };
 
@@ -1695,8 +1969,14 @@ pub mod ast {
     pub struct Circuit {
         pub name: String,
         pub components: Vec<Component>,
+        pub ports: Vec<Port>,
         pub src_begin: usize,
         pub src_end: usize,
+    }
+
+    pub struct Port {
+        pub component: String,
+        pub annotation: PortAnnotation,
     }
 
     pub struct BackendCircuit {
@@ -1795,6 +2075,92 @@ mod tests {
         // Out-of-range strength.
         let src = "circuit { %0 = loop_memory 16, 0, [0, 0, 0] }";
         assert!(RILModule::parse_from_string(src).is_err());
+        // Strengths that used to slip through as u8 casts and reach
+        // unchecked backend indexing (wire/constant/far_input/link).
+        for src in [
+            "circuit { %0 = wire 200, [] }",
+            "circuit { %0 = constant 300 }",
+            "circuit { %0 = comparator compare, 255, false, 0, [], [] }",
+            "circuit { %0 = comparator compare, 16, false, 0, [], [] }",
+            "circuit { %1 = lever false %0 = lamp false, [%1:15] }",
+            "circuit { %1 = lever false %0 = lamp false, [%1:200] }",
+            "circuit { %0 = note_block 25, harp, [] }",
+            // Unknown input reference and duplicate names used to
+            // panic / silently rewire in get_graph.
+            "circuit { %0 = lamp false, [%missing:0] }",
+            "circuit { %0 = lever false %0 = lever true }",
+            // Table/stage inconsistency: runtime would trust the
+            // stages, analysis the table.
+            "circuit { %1 = lever false %0 = analog_lut1 0, [0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [%1:0] }",
+        ] {
+            assert!(
+                RILModule::parse_from_string(src).is_err(),
+                "should reject: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn lut2_first_stage_lut1_and_sampled_contrib_round_trip() {
+        // First-stage Lut1 (dumped form) parses back; sampled
+        // contrib drops its stage instead of carrying a dead one.
+        let src = "circuit @test { %1 = lever false %2 = lever false %0 = analog_lut2 0, 3, 0, [8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0, 0], [%1:0], [%2:0] }";
+        let module = RILModule::parse_from_string(src).unwrap();
+        let (_, global) = module.globals.iter().next().unwrap();
+        let crate::ril::ast::Global::Circuit(circuit) = global else {
+            panic!("expected circuit");
+        };
+        let graph = module.get_graph(circuit);
+        let mut dumped = String::new();
+        dump_graph(&mut dumped, &graph, "test").unwrap();
+        RILModule::parse_from_string(&dumped).unwrap();
+
+        let zeros = "[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]";
+        let src = format!(
+            "circuit @test {{ %1 = lever false %2 = lever false %0 = analog_lut2 0, delay 2, sampled, contrib, 0, {zeros}, {zeros}, [%1:0], [%2:0] }}"
+        );
+        let module = RILModule::parse_from_string(&src).unwrap();
+        let (_, global) = module.globals.iter().next().unwrap();
+        let crate::ril::ast::Global::Circuit(circuit) = global else {
+            panic!("expected circuit");
+        };
+        let graph = module.get_graph(circuit);
+        for node in graph.all_node_weights() {
+            assert!(node.ty.lut_invariant_ok());
+        }
+        let mut dumped = String::new();
+        dump_graph(&mut dumped, &graph, "test").unwrap();
+        RILModule::parse_from_string(&dumped).unwrap();
+    }
+
+    #[test]
+    fn port_annotations_round_trip_with_custom_type() {
+        let src = r#"circuit @test { %a = lever false %y = lamp false, [%a:0] port "a" "in" "a" "4NumSys" "4NumSys := [0:3] | [4:7] | [8:11] | [12:15]" "unknown" port "y" "out" "y" "Bool" "Bool := [0] | [1:15]" "verified" }"#;
+        let module = RILModule::parse_from_string(src).unwrap();
+        let (_, global) = module.globals.iter().next().unwrap();
+        let crate::ril::ast::Global::Circuit(circuit) = global else {
+            panic!("expected circuit");
+        };
+        let graph = module.get_graph(circuit);
+        let mut dumped = String::new();
+        dump_graph(&mut dumped, &graph, "test").unwrap();
+        let module = RILModule::parse_from_string(&dumped).unwrap();
+        let (_, global) = module.globals.iter().next().unwrap();
+        let crate::ril::ast::Global::Circuit(circuit) = global else {
+            panic!("expected circuit");
+        };
+        let graph = module.get_graph(circuit);
+        let ports: Vec<_> = graph
+            .all_node_weights()
+            .filter_map(|node| node.annotations.port.as_ref())
+            .collect();
+        assert_eq!(ports.len(), 2);
+        assert!(ports.iter().any(|port| port.type_name == "4NumSys"
+            && port.signal_type.groups.len() == 4
+            && port.is_input));
+        assert!(ports
+            .iter()
+            .any(|port| port.name == "y" && port.verified == Some(true)));
     }
 
     #[test]

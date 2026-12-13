@@ -12,6 +12,7 @@ pub(super) fn update_node(
     lut2_states: &mut [Lut2State],
     lut_loop_states: &mut [super::node::LoopState],
     loop_groups: &mut [super::node::LoopGroupState],
+    loop_readers: &[Vec<usize>],
     tick_gen: u32,
     nodes: &mut Nodes,
     node_id: NodeId,
@@ -154,24 +155,23 @@ pub(super) fn update_node(
                                 loop_groups: &[super::node::LoopGroupState],
                                 nodes: &mut Nodes,
                                 scheduler: &mut TickScheduler| {
-                let readers: Vec<(usize, usize, usize)> = lut_loop_states
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, state)| state.group == group_index && !state.is_write())
-                    .map(|(id, state)| (id, state.node_index, state.offset))
-                    .collect();
-                for (reader_id, reader_index, reader_offset) in readers {
+                for &reader_id in loop_readers
+                    .get(group_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                {
+                    let (reader_index, reader_offset) = {
+                        let state = &lut_loop_states[reader_id];
+                        (state.node_index, state.offset)
+                    };
                     if !lut_loop_states[reader_id].claim_wakeup(tick_gen.wrapping_add(1)) {
                         continue;
                     }
                     let reader = nodes.get(reader_index);
                     let next =
                         loop_groups[group_index].output_at(reader_offset, tick_gen.wrapping_add(1));
-                    let priority = if next < nodes[reader].output_power {
-                        TickPriority::Higher
-                    } else {
-                        TickPriority::High
-                    };
+                    let priority =
+                        lut_loop_states[reader_id].wake_priority(next, nodes[reader].output_power);
                     let node = &mut nodes[reader];
                     schedule_tick(scheduler, reader, node, 1, priority);
                 }

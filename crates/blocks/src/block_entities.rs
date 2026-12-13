@@ -93,8 +93,11 @@ impl SignBlockEntityText {
     }
 
     pub fn decode(data: &[u8]) -> nbt::Value {
+        // Corrupt plot-save/schematic data must not panic the
+        // server; an undecodable sign reads as empty.
         let mut cur = Cursor::new(data);
-        nbt::Value::from_reader(0xa, &mut cur).unwrap()
+        nbt::Value::from_reader(0xa, &mut cur)
+            .unwrap_or_else(|_| nbt::Value::Compound(Default::default()))
     }
 }
 
@@ -296,20 +299,31 @@ impl BlockEntity {
         use nbt::Value;
         match id.trim_start_matches("minecraft:") {
             "comparator" => Some(BlockEntity::Comparator {
-                output_strength: *nbt_unwrap_val!(&nbt["OutputSignal"], Value::Int) as u8,
+                // Clamp: an out-of-range strength would reach
+                // unchecked backend indexing.
+                output_strength: match nbt.get("OutputSignal") {
+                    Some(Value::Int(value)) => (*value).clamp(0, 15) as u8,
+                    _ => 0,
+                },
             }),
-            "furnace" => BlockEntity::load_container(
-                nbt_unwrap_val!(&nbt["Items"], Value::List),
-                ContainerType::Furnace,
-            ),
-            "barrel" => BlockEntity::load_container(
-                nbt_unwrap_val!(&nbt["Items"], Value::List),
-                ContainerType::Barrel,
-            ),
-            "hopper" => BlockEntity::load_container(
-                nbt_unwrap_val!(&nbt["Items"], Value::List),
-                ContainerType::Hopper,
-            ),
+            "furnace" => match nbt.get("Items") {
+                Some(Value::List(items)) => {
+                    BlockEntity::load_container(items, ContainerType::Furnace)
+                }
+                _ => None,
+            },
+            "barrel" => match nbt.get("Items") {
+                Some(Value::List(items)) => {
+                    BlockEntity::load_container(items, ContainerType::Barrel)
+                }
+                _ => None,
+            },
+            "hopper" => match nbt.get("Items") {
+                Some(Value::List(items)) => {
+                    BlockEntity::load_container(items, ContainerType::Hopper)
+                }
+                _ => None,
+            },
             "sign" => {
                 let sign = if nbt.contains_key("Text1") {
                     // This is the pre-1.20 encoding
@@ -338,17 +352,18 @@ impl BlockEntity {
                     }
                 } else {
                     let get_side = |side| {
-                        let side = &nbt[side];
-                        if !matches!(side, nbt::Value::Compound(_)) {
-                            return None;
-                        }
+                        let Some(side @ nbt::Value::Compound(_)) = nbt.get(side) else {
+                            return SignBlockEntityText::default().encode();
+                        };
                         let mut data = Vec::new();
-                        side.to_writer(&mut data).unwrap();
-                        Some(data)
+                        if side.to_writer(&mut data).is_err() {
+                            return SignBlockEntityText::default().encode();
+                        }
+                        data
                     };
                     SignBlockEntity {
-                        front_text: get_side("front_text")?,
-                        back_text: get_side("back_text")?,
+                        front_text: get_side("front_text"),
+                        back_text: get_side("back_text"),
                     }
                 };
                 Some(BlockEntity::Sign(Box::new(sign)))

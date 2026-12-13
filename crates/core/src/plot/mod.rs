@@ -719,9 +719,6 @@ impl Plot {
         )) {
             debug!("ignoring bad redpiler types config: {e}");
         }
-        // An explicit `--types-file=` on the command line was loaded
-        // into options already; it wins over embedded and config.
-        registry.merge(&options.signal_types);
         options.signal_types = registry;
         debug!("Starting redpiler");
         self.scoreboard
@@ -1192,7 +1189,7 @@ impl Plot {
             error!("Note: it most likely came from a server running plot scale {}, this server is running a plot scale of {}", possible_scale, PLOT_SCALE);
         }
         let world = PlotWorld {
-            redpiler_types: None,
+            redpiler_types: plot_data.redpiler_types.clone(),
             x,
             z,
             chunks,
@@ -1261,6 +1258,7 @@ impl Plot {
             world_send_rate: world.world_send_rate,
             chunk_data,
             pending_ticks: world.to_be_ticked.clone(),
+            redpiler_types: world.redpiler_types.clone(),
         };
         if let Err(error) = data.save_to_file(format!("./world/plots/p{},{}", world.x, world.z)) {
             error!("Failed to save plot ({}, {}): {error}", world.x, world.z);

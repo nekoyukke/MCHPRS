@@ -126,15 +126,18 @@ impl DirectBackend {
                             write_mode,
                             input_power,
                         );
-                        let readers: Vec<(usize, usize, usize)> = self
+                        for reader_pos in 0..self
                             .lut_states
-                            .loops
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, state)| state.group == group_index && !state.is_write())
-                            .map(|(id, state)| (id, state.node_index, state.offset))
-                            .collect();
-                        for (reader_id, reader_index, reader_offset) in readers {
+                            .loop_readers
+                            .get(group_index)
+                            .map(Vec::len)
+                            .unwrap_or(0)
+                        {
+                            let reader_id = self.lut_states.loop_readers[group_index][reader_pos];
+                            let (reader_index, reader_offset) = {
+                                let state = &self.lut_states.loops[reader_id];
+                                (state.node_index, state.offset)
+                            };
                             if !self.lut_states.loops[reader_id]
                                 .claim_wakeup(self.tick_gen.wrapping_add(1))
                             {
@@ -143,11 +146,8 @@ impl DirectBackend {
                             let reader = self.nodes.get(reader_index);
                             let next = self.lut_states.loop_groups[group_index]
                                 .output_at(reader_offset, self.tick_gen.wrapping_add(1));
-                            let priority = if next < self.nodes[reader].output_power {
-                                mchprs_world::TickPriority::Higher
-                            } else {
-                                mchprs_world::TickPriority::High
-                            };
+                            let priority = self.lut_states.loops[reader_id]
+                                .wake_priority(next, self.nodes[reader].output_power);
                             let node = &mut self.nodes[reader];
                             schedule_tick(&mut self.scheduler, reader, node, 1, priority);
                         }

@@ -42,7 +42,9 @@ pub struct CompilerOptions {
     pub io_only: bool,
     /// Update all blocks in the input region after reset.
     pub update: bool,
-    /// Export a dot file of the graph after backend compile (backend dependent)
+    /// Export a dot file of the graph after backend compile (backend
+    /// dependent). API/rilc only: deliberately not settable from
+    /// compile flags, so players cannot make the server write files.
     pub export_dot_graph: bool,
     /// Consider a redstone dot to be an output block (for color screens)
     pub wire_dot_out: bool,
@@ -50,17 +52,21 @@ pub struct CompilerOptions {
     pub illegal_states_out: bool,
     /// Consider a redstone cross to be an output block (for sprite screens without illegal wire states)
     pub wire_cross_out: bool,
-    /// Print out the RIL circuit after every redpiler pass
+    /// Print out the RIL circuit after every redpiler pass.
+    /// API/rilc only, not a compile flag (log flooding).
     pub print_after_all: bool,
-    /// Print out the RIL circuit before starting backend compile
+    /// Print out the RIL circuit before starting backend compile.
+    /// API/rilc only, not a compile flag (log flooding).
     pub print_before_backend: bool,
     /// The backend variant to be used after compilation
     pub backend_variant: BackendVariant,
-    /// A comma separated list of passes to run. This can only be used by the rilc driver.
+    /// A comma separated list of passes to run. API/rilc only: not
+    /// settable from compile flags.
     pub passes: Option<String>,
     /// Signal type definitions for port markers. Built by the caller
     /// from schematic-embedded definitions overridden by the server
-    /// config file; `--types-file=<path>` loads more definitions.
+    /// config file. Deliberately not settable from compile flags:
+    /// players must not make the server read arbitrary files.
     pub signal_types: signal_type::SignalTypeRegistry,
     /// Explicit port markers (position, marker), in addition to marker
     /// signs found in the world. Used by schematic paste and tests.
@@ -75,31 +81,44 @@ pub enum BackendVariant {
 
 impl CompilerOptions {
     fn parse_option(&mut self, option: &str) {
-        if option.starts_with("--") {
-            if let Some(passes_str) = option.strip_prefix("--passes=") {
-                self.passes = Some(passes_str.to_owned());
-                return;
-            }
-            if let Some(types_path) = option.strip_prefix("--types-file=") {
-                if let Err(e) = self
-                    .signal_types
-                    .load_config_file(std::path::Path::new(types_path))
-                {
-                    warn!("failed to load signal types: {e}");
-                }
-                return;
-            }
+        self.parse_option_inner(option, false);
+    }
 
+    fn parse_option_inner(&mut self, option: &str, trusted: bool) {
+        if option.starts_with("--") {
+            // Debug/file/pass-selection flags are only accepted
+            // from trusted input (RIL test args / rilc): the plain
+            // parser is player-reachable through /rp compile, and
+            // those flags would let a player write files, flood
+            // logs, or select arbitrary pass pipelines.
+            if trusted {
+                if let Some(passes_str) = option.strip_prefix("--passes=") {
+                    self.passes = Some(passes_str.to_owned());
+                    return;
+                }
+                match option {
+                    "--export-dot" => {
+                        self.export_dot_graph = true;
+                        return;
+                    }
+                    "--print-after-all" => {
+                        self.print_after_all = true;
+                        return;
+                    }
+                    "--print-before-backend" => {
+                        self.print_before_backend = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match option {
                 "--optimize" => self.optimize = true,
                 "--io-only" => self.io_only = true,
                 "--update" => self.update = true,
-                "--export-dot" => self.export_dot_graph = true,
                 "--wire-dot-out" => self.wire_dot_out = true,
                 "--illegal-states-out" => self.illegal_states_out = true,
                 "--wire-cross-out" => self.wire_cross_out = true,
-                "--print-after-all" => self.print_after_all = true,
-                "--print-before-backend" => self.print_before_backend = true,
                 // FIXME: use actual error handling
                 _ => warn!("Unrecognized option: {}", option),
             }
@@ -123,11 +142,22 @@ impl CompilerOptions {
         }
     }
 
+    /// Player-reachable flag parsing (/rp compile): debug, file,
+    /// and pass-selection flags are ignored.
     pub fn parse(str: &str) -> CompilerOptions {
         let mut co: CompilerOptions = Default::default();
-        let options = str.split_whitespace();
-        for option in options {
+        for option in str.split_whitespace() {
             co.parse_option(option);
+        }
+        co
+    }
+
+    /// Trusted flag parsing for RIL test args and rilc, where
+    /// --passes=/--export-dot/--print-* are legitimate.
+    pub fn parse_trusted(str: &str) -> CompilerOptions {
+        let mut co: CompilerOptions = Default::default();
+        for option in str.split_whitespace() {
+            co.parse_option_inner(option, true);
         }
         co
     }
@@ -310,5 +340,21 @@ mod tests {
         let options = CompilerOptions::parse(input);
 
         assert_eq!(options, expected_options);
+    }
+
+    #[test]
+    fn player_flags_cannot_write_files_or_select_passes() {
+        let options = CompilerOptions::parse(
+            "--export-dot --print-after-all --print-before-backend --passes=analog-lut --types-file=/etc/passwd -o",
+        );
+        assert!(options.optimize);
+        assert!(!options.export_dot_graph);
+        assert!(!options.print_after_all);
+        assert!(!options.print_before_backend);
+        assert_eq!(options.passes, None);
+        // Trusted parsing (RIL test args) still accepts them.
+        let trusted = CompilerOptions::parse_trusted("--passes=analog-lut --print-after-all");
+        assert_eq!(trusted.passes.as_deref(), Some("analog-lut"));
+        assert!(trusted.print_after_all);
     }
 }

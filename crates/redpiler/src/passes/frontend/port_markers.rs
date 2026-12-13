@@ -21,7 +21,7 @@ use crate::{CompilerInput, CompilerOptions};
 use mchprs_blocks::block_entities::BlockEntity;
 use mchprs_blocks::BlockPos;
 use mchprs_world::{for_each_block_optimized, World};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::warn;
 
 pub struct PortMarkers;
@@ -66,9 +66,17 @@ pub fn attach_markers(
     options: &CompilerOptions,
     markers: &[(BlockPos, PortMarker)],
 ) -> usize {
+    // Position -> nodes map, built once instead of scanning the
+    // whole graph per marker.
+    let mut by_pos: FxHashMap<BlockPos, Vec<NodeIdx>> = FxHashMap::default();
+    for idx in graph.node_indices() {
+        for (pos, _) in &graph[idx].block {
+            by_pos.entry(*pos).or_default().push(idx);
+        }
+    }
     let mut attached = 0;
     let mut seen_names: FxHashSet<String> = FxHashSet::default();
-    for (pos, marker) in markers {
+    for (pos, marker) in markers.iter().take(4096) {
         if seen_names.contains(&marker.name) {
             warn!(
                 "duplicate port marker {}:{} at {}, skipping",
@@ -87,7 +95,7 @@ pub fn attach_markers(
             );
             continue;
         };
-        let Some(node_idx) = port_node_for(graph, *pos) else {
+        let Some(node_idx) = port_node_for(graph, &by_pos, *pos) else {
             warn!(
                 "port marker {}:{} at {} does not unambiguously touch a node, skipping",
                 if marker.is_input { "in" } else { "out" },
@@ -120,7 +128,11 @@ pub fn attach_markers(
     attached
 }
 
-fn port_node_for(graph: &CompileGraph, sign_pos: BlockPos) -> Option<NodeIdx> {
+fn port_node_for(
+    graph: &CompileGraph,
+    by_pos: &FxHashMap<BlockPos, Vec<NodeIdx>>,
+    sign_pos: BlockPos,
+) -> Option<NodeIdx> {
     let neighbours = [
         BlockPos::new(sign_pos.x.wrapping_add(1), sign_pos.y, sign_pos.z),
         BlockPos::new(sign_pos.x.wrapping_sub(1), sign_pos.y, sign_pos.z),
@@ -130,14 +142,13 @@ fn port_node_for(graph: &CompileGraph, sign_pos: BlockPos) -> Option<NodeIdx> {
         BlockPos::new(sign_pos.x, sign_pos.y, sign_pos.z.wrapping_sub(1)),
     ];
     let mut candidates: Vec<NodeIdx> = Vec::new();
-    for idx in graph.node_indices() {
-        if graph[idx]
-            .block
-            .iter()
-            .any(|(pos, _)| neighbours.contains(pos))
-            && !candidates.contains(&idx)
-        {
-            candidates.push(idx);
+    for neighbour in neighbours {
+        if let Some(nodes) = by_pos.get(&neighbour) {
+            for &idx in nodes {
+                if !candidates.contains(&idx) {
+                    candidates.push(idx);
+                }
+            }
         }
     }
     match candidates.len() {

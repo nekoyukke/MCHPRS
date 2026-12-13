@@ -198,7 +198,16 @@ fn parse_block(str: &str) -> Option<Block> {
     Some(block)
 }
 
+/// Upper bounds for untrusted schematic input. A plot is
+/// 512x384x512, so anything larger cannot be pasted anyway.
+const MAX_SCHEMATIC_VOLUME: u64 = 512 * 384 * 512;
+const MAX_SCHEMATIC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_REDPLIER_TYPES_BYTES: usize = 64 * 1024;
+
 pub fn load_schematic(path: &Path) -> Result<WorldEditClipboard> {
+    if fs::metadata(path)?.len() > MAX_SCHEMATIC_FILE_BYTES {
+        bail!("schematic file too large");
+    }
     let mut file = File::open(path)?;
     let nbt = nbt::Blob::from_gzip_reader(&mut file)?;
 
@@ -208,7 +217,10 @@ pub fn load_schematic(path: &Path) -> Result<WorldEditClipboard> {
         &nbt.content
     };
 
-    let version = nbt_as!(root["Version"], nbt::Value::Int);
+    let version = *nbt_as!(
+        root.get("Version").context("missing Version")?,
+        nbt::Value::Int
+    );
     match version {
         2 | 3 => load_schematic_sponge(root, version),
         _ => bail!("unknown schematic version: {}", version),
@@ -224,12 +236,21 @@ fn read_block_container(
 ) -> Result<(PalettedBitBuffer, FxHashMap<BlockPos, BlockEntity>)> {
     use nbt::Value;
 
-    let nbt_palette = nbt_as!(&nbt["Palette"], Value::Compound);
+    let nbt_palette = nbt_as!(
+        nbt.get("Palette").context("missing Palette")?,
+        Value::Compound
+    );
+    if nbt_palette.len() > 100_000 {
+        bail!("schematic palette too large");
+    }
     let mut palette: FxHashMap<u32, u32> = FxHashMap::default();
     for (k, v) in nbt_palette {
-        let id = *nbt_as!(v, Value::Int) as u32;
+        let id = *nbt_as!(v, Value::Int);
+        if id < 0 {
+            bail!("negative palette id");
+        }
         let block = parse_block(k).with_context(|| format!("error parsing block: {}", k))?;
-        palette.insert(id, block.get_id());
+        palette.insert(id as u32, block.get_id());
     }
 
     let data_name = match version {
@@ -237,45 +258,77 @@ fn read_block_container(
         3 => "Data",
         _ => unreachable!(),
     };
-    let blocks: Vec<u8> = nbt_as!(&nbt[data_name], Value::ByteArray)
-        .iter()
-        .map(|b| *b as u8)
-        .collect();
+    let blocks: Vec<u8> = nbt_as!(
+        nbt.get(data_name).context("missing block data")?,
+        Value::ByteArray
+    )
+    .iter()
+    .map(|b| *b as u8)
+    .collect();
+    let volume = size_x as u64 * size_y as u64 * size_z as u64;
+    if blocks.len() as u64 > volume.saturating_mul(5) {
+        bail!("schematic block data too large");
+    }
 
-    let mut data = PalettedBitBuffer::new((size_x * size_y * size_z) as usize, 9);
-    let mut i = 0;
+    let mut data = PalettedBitBuffer::new(volume as usize, 9);
+    let mut i = 0usize;
     for y_offset in (0..size_y).map(|y| y * size_z * size_x) {
         for z_offset in (0..size_z).map(|z| z * size_x) {
             for x in 0..size_x {
-                let mut blockstate_id = 0;
+                let mut blockstate_id = 0u32;
                 // Max varint length is 5
                 for varint_len in 0..=5 {
-                    blockstate_id |= ((blocks[i] & 127) as u32) << (varint_len * 7);
-                    if (blocks[i] & 128) != 128 {
-                        i += 1;
+                    let byte = *blocks.get(i).context("truncated block data")?;
+                    blockstate_id |= ((byte & 127) as u32) << (varint_len * 7);
+                    i += 1;
+                    if (byte & 128) != 128 {
                         break;
                     }
-                    i += 1;
+                    if varint_len == 5 {
+                        bail!("block data varint too long");
+                    }
                 }
-                let entry = *palette.get(&blockstate_id).unwrap();
+                let entry = *palette
+                    .get(&blockstate_id)
+                    .context("unknown palette id in block data")?;
                 data.set_entry((y_offset + z_offset + x) as usize, entry);
             }
         }
     }
-    let block_entities = nbt_as!(&nbt["BlockEntities"], Value::List);
+    let block_entities = nbt_as!(
+        nbt.get("BlockEntities").context("missing BlockEntities")?,
+        Value::List
+    );
+    if block_entities.len() as u64 > volume {
+        bail!("too many block entities");
+    }
     let mut parsed_block_entities = FxHashMap::default();
     for block_entity in block_entities {
         let val = nbt_as!(block_entity, Value::Compound);
-        let pos_array = nbt_as!(&val["Pos"], Value::IntArray);
+        let pos_array = nbt_as!(
+            val.get("Pos").context("block entity missing Pos")?,
+            Value::IntArray
+        );
+        if pos_array.len() < 3 {
+            bail!("block entity Pos too short");
+        }
         let pos = BlockPos {
             x: pos_array[0],
             y: pos_array[1],
             z: pos_array[2],
         };
-        let id = nbt_as!(&val.get("Id").unwrap_or_else(|| &val["id"]), Value::String);
+        let id = nbt_as!(
+            val.get("Id")
+                .or_else(|| val.get("id"))
+                .context("block entity missing Id")?,
+            Value::String
+        );
         let data = match version {
             2 => val,
-            3 => nbt_as!(&val["Data"], Value::Compound),
+            3 => nbt_as!(
+                val.get("Data").context("block entity missing Data")?,
+                Value::Compound
+            ),
             _ => unreachable!(),
         };
         if let Some(parsed) = BlockEntity::from_nbt(id, data) {
@@ -292,9 +345,16 @@ fn load_schematic_sponge(
 ) -> Result<WorldEditClipboard> {
     use nbt::Value;
 
-    let size_x = nbt_as!(nbt["Width"], Value::Short) as u32;
-    let size_z = nbt_as!(nbt["Length"], Value::Short) as u32;
-    let size_y = nbt_as!(nbt["Height"], Value::Short) as u32;
+    let size_x = *nbt_as!(nbt.get("Width").context("missing Width")?, Value::Short);
+    let size_z = *nbt_as!(nbt.get("Length").context("missing Length")?, Value::Short);
+    let size_y = *nbt_as!(nbt.get("Height").context("missing Height")?, Value::Short);
+    if size_x <= 0 || size_y <= 0 || size_z <= 0 {
+        bail!("schematic dimensions must be positive");
+    }
+    let (size_x, size_y, size_z) = (size_x as u32, size_y as u32, size_z as u32);
+    if size_x as u64 * size_y as u64 * size_z as u64 > MAX_SCHEMATIC_VOLUME {
+        bail!("schematic volume too large");
+    }
 
     let (offset_x, offset_y, offset_z) = match version {
         2 => {
@@ -307,11 +367,20 @@ fn load_schematic_sponge(
             {
                 (
                     -nbt_as!(offset_x, Value::Int),
-                    -nbt_as!(metadata["WEOffsetY"], Value::Int),
-                    -nbt_as!(metadata["WEOffsetZ"], Value::Int),
+                    -nbt_as!(
+                        metadata.get("WEOffsetY").context("missing WEOffsetY")?,
+                        Value::Int
+                    ),
+                    -nbt_as!(
+                        metadata.get("WEOffsetZ").context("missing WEOffsetZ")?,
+                        Value::Int
+                    ),
                 )
             } else if let Some(offset) = nbt.get("Offset") {
                 let offset_array = nbt_as!(offset, Value::IntArray);
+                if offset_array.len() < 3 {
+                    bail!("schematic Offset too short");
+                }
                 (-offset_array[0], -offset_array[1], -offset_array[2])
             } else {
                 (0, 0, 0)
@@ -320,6 +389,9 @@ fn load_schematic_sponge(
         3 => {
             if let Some(offset_array) = nbt.get("Offset") {
                 let offset_array = nbt_as!(offset_array, Value::IntArray);
+                if offset_array.len() < 3 {
+                    bail!("schematic Offset too short");
+                }
                 (-offset_array[0], -offset_array[1], -offset_array[2])
             } else {
                 (0, 0, 0)
@@ -331,7 +403,10 @@ fn load_schematic_sponge(
     let (data, block_entities) = read_block_container(
         match version {
             2 => nbt,
-            3 => nbt_as!(&nbt["Blocks"], Value::Compound),
+            3 => nbt_as!(
+                nbt.get("Blocks").context("missing Blocks")?,
+                Value::Compound
+            ),
             _ => unreachable!(),
         },
         version,
@@ -341,7 +416,10 @@ fn load_schematic_sponge(
     )?;
     let redpiler_types = match nbt.get("Metadata") {
         Some(nbt::Value::Compound(metadata)) => match metadata.get("RedpilerTypes") {
-            Some(nbt::Value::String(types)) => Some(types.clone()),
+            Some(nbt::Value::String(types)) if types.len() <= MAX_REDPLIER_TYPES_BYTES => {
+                Some(types.clone())
+            }
+            Some(nbt::Value::String(_)) => bail!("embedded RedpilerTypes too large"),
             _ => None,
         },
         _ => None,

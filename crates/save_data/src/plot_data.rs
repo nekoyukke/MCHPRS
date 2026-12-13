@@ -165,6 +165,23 @@ pub struct PlotData {
     pub world_send_rate: WorldSendRate,
     pub chunk_data: Vec<ChunkData>,
     pub pending_ticks: Vec<TickEntry>,
+    /// Redpiler signal type definitions embedded in the plot (from
+    /// a pasted schematic). Appended after the version-4 fields
+    /// without bumping VERSION: bincode readers ignore trailing
+    /// bytes, so older binaries load the plot and drop the types,
+    /// and this reader falls back to the old layout below when the
+    /// field is absent.
+    pub redpiler_types: Option<String>,
+}
+
+/// The version-4 layout without `redpiler_types`, for loading plots
+/// saved before type definitions were persisted.
+#[derive(Debug, Deserialize)]
+struct PlotDataV4 {
+    tps: Tps,
+    world_send_rate: WorldSendRate,
+    chunk_data: Vec<ChunkData>,
+    pending_ticks: Vec<TickEntry>,
 }
 
 impl PlotData {
@@ -189,7 +206,19 @@ impl PlotData {
 
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
-        Ok(bincode::deserialize(&buf)?)
+        match bincode::deserialize::<PlotData>(&buf) {
+            Ok(data) => Ok(data),
+            Err(_) => {
+                let old: PlotDataV4 = bincode::deserialize(&buf)?;
+                Ok(PlotData {
+                    tps: old.tps,
+                    world_send_rate: old.world_send_rate,
+                    chunk_data: old.chunk_data,
+                    pending_ticks: old.pending_ticks,
+                    redpiler_types: None,
+                })
+            }
+        }
     }
 
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), PlotSaveError> {
@@ -199,5 +228,60 @@ impl PlotData {
             let data = bincode::serialize(self)?;
             Ok(file.write_all(&data)?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redpiler_types_round_trip_and_old_layout_loads() {
+        let data = PlotData {
+            tps: Tps::Limited(10.0),
+            world_send_rate: WorldSendRate::default(),
+            chunk_data: Vec::new(),
+            pending_ticks: Vec::new(),
+            redpiler_types: Some("Bool := [0] | [1:15]".to_owned()),
+        };
+        let path = std::env::temp_dir().join("mchprs_plot_types_test");
+        data.save_to_file(&path).unwrap();
+        let loaded = PlotData::load_from_file(&path).unwrap();
+        assert_eq!(loaded.redpiler_types, data.redpiler_types);
+
+        // Old layout (no trailing field) still loads, types absent.
+        let old = PlotDataV4 {
+            tps: Tps::Limited(10.0),
+            world_send_rate: WorldSendRate::default(),
+            chunk_data: Vec::new(),
+            pending_ticks: Vec::new(),
+        };
+        // PlotDataV4 is Deserialize-only; serialize via a mirror tuple
+        // of the same field order using bincode on the new struct
+        // with the trailing field stripped is not possible, so write
+        // the fields manually through a Serialize helper.
+        #[derive(Serialize)]
+        struct OldMirror {
+            tps: Tps,
+            world_send_rate: WorldSendRate,
+            chunk_data: Vec<ChunkData>,
+            pending_ticks: Vec<TickEntry>,
+        }
+        let _ = old;
+        let mirror = OldMirror {
+            tps: Tps::Limited(10.0),
+            world_send_rate: WorldSendRate::default(),
+            chunk_data: Vec::new(),
+            pending_ticks: Vec::new(),
+        };
+        let mut file = File::create(&path).unwrap();
+        file.write_all(PLOT_MAGIC).unwrap();
+        file.write_u32::<LittleEndian>(VERSION).unwrap();
+        file.write_all(&bincode::serialize(&mirror).unwrap())
+            .unwrap();
+        drop(file);
+        let loaded = PlotData::load_from_file(&path).unwrap();
+        assert_eq!(loaded.redpiler_types, None);
+        let _ = std::fs::remove_file(path);
     }
 }

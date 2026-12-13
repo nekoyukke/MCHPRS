@@ -62,15 +62,21 @@ impl SignalType {
     pub fn parse(definition: &str) -> Result<SignalType> {
         let (name, body) = definition
             .split_once(":=")
-            .ok_or_else(|| err(format!("expected `Name := ...`, got `{definition}`")))?;
+            .ok_or_else(|| err("expected `Name := ...`".to_owned()))?;
         let name = name.trim().to_owned();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(err(format!("invalid type name `{name}`")));
+        if name.is_empty()
+            || name.len() > 64
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(err("invalid type name".to_owned()));
         }
         let mut groups = Vec::new();
         let mut covered = 0u16;
         let mut empty_covered = false;
         for part in body.split('|') {
+            if groups.len() >= 17 {
+                return Err(err(format!("{name}: too many groups")));
+            }
             let part = part.trim();
             if part == "Empty" {
                 if empty_covered {
@@ -86,7 +92,7 @@ impl SignalType {
             let inner = part
                 .strip_prefix('[')
                 .and_then(|p| p.strip_suffix(']'))
-                .ok_or_else(|| err(format!("{name}: expected `[..]` or `Empty`, got `{part}`")))?;
+                .ok_or_else(|| err(format!("{name}: expected `[..]` or `Empty`")))?;
             let mut strengths = 0u16;
             for item in inner.split(',') {
                 let item = item.trim();
@@ -238,12 +244,18 @@ impl SignalTypeRegistry {
     /// ignored. Later definitions override earlier ones with the same
     /// name, which is how config overrides schematic metadata.
     pub fn load_definitions(&mut self, text: &str) -> Result<()> {
+        if text.len() > 64 * 1024 {
+            return Err(err("signal type definitions too large".to_owned()));
+        }
         // Atomic: parse everything first; on error nothing applies.
         let mut parsed = Vec::new();
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
+            }
+            if parsed.len() >= 1024 {
+                return Err(err("too many signal type definitions".to_owned()));
             }
             parsed.push(SignalType::parse(line)?);
         }
@@ -256,6 +268,12 @@ impl SignalTypeRegistry {
     /// Load definitions from a config file. A missing file is not an
     /// error: the registry keeps whatever it already has.
     pub fn load_config_file(&mut self, path: &std::path::Path) -> Result<()> {
+        if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 64 * 1024 {
+            return Err(err(format!(
+                "signal type config {} too large",
+                path.display()
+            )));
+        }
         match std::fs::read_to_string(path) {
             Ok(text) => self.load_definitions(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -304,14 +322,23 @@ impl PortMarker {
         };
         let mut parts = rest.split(':');
         let name = parts.next()?.trim();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if name.is_empty()
+            || name.len() > 64
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             return None;
         }
         let type_name = match parts.next() {
             Some(type_name) => type_name.trim(),
             None => "Analog",
         };
-        if parts.next().is_some() || type_name.is_empty() {
+        if parts.next().is_some()
+            || type_name.is_empty()
+            || type_name.len() > 64
+            || !type_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             return None;
         }
         Some(PortMarker {

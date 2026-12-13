@@ -316,9 +316,14 @@ fn try_fold_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) -> bool {
     }
     let inverting = torch_count > 0;
     // Gauge parity c[i] = parity of torches in (0, i].
-    let gauge: Vec<usize> = (0..period)
-        .map(|i| torches[1..=i].iter().filter(|torch| **torch).count() % 2)
-        .collect();
+    let mut gauge = Vec::with_capacity(period);
+    let mut parity = 0usize;
+    for i in 0..period {
+        if i > 0 && torches[i] {
+            parity ^= 1;
+        }
+        gauge.push(parity);
+    }
     let tape_offset = |offset: usize| {
         if inverting {
             offset + period * gauge[offset]

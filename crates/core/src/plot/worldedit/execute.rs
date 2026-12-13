@@ -239,8 +239,14 @@ pub(super) fn execute_paste(ctx: CommandExecuteContext<'_>) {
             offset_z + cb.size_z as i32 - 1,
         );
         capture_undo(ctx.plot, ctx.player, first_pos, second_pos);
-        if cb.redpiler_types.is_some() {
-            ctx.plot.redpiler_types = cb.redpiler_types.clone();
+        if let Some(types) = &cb.redpiler_types {
+            // Merge over any types already on the plot (later
+            // definitions win), so pasting does not silently drop
+            // definitions other parts of the plot still use.
+            ctx.plot.redpiler_types = Some(match &ctx.plot.redpiler_types {
+                Some(existing) => format!("{existing}\n{types}"),
+                None => types.clone(),
+            });
         }
         paste_clipboard(ctx.plot, cb, pos, ctx.has_flag('a'));
         if ctx.has_flag('u') {

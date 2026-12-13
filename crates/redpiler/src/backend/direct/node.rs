@@ -167,15 +167,15 @@ pub enum NodeType {
     /// Index into the backend's LUT state storage, so that `Node` stays
     /// small enough to fit in a cache line.
     AnalogLut1 {
-        lut_id: u16,
+        lut_id: u32,
     },
     /// Index into the backend's two-input LUT state storage.
     AnalogLut2 {
-        lut_id: u16,
+        lut_id: u32,
     },
     /// Index into the backend's loop memory state storage.
     LoopMemory {
-        loop_id: u16,
+        loop_id: u32,
     },
 }
 
@@ -187,6 +187,9 @@ pub struct LutStates {
     pub loops: Vec<LoopState>,
     pub loop_groups: Vec<LoopGroupState>,
     pub loop_group_ids: Vec<u32>,
+    /// Read-port loop ids per group, built at compile time so a
+    /// write wakes its readers without scanning every loop port.
+    pub loop_readers: Vec<Vec<usize>>,
 }
 
 /// A tick entry a LUT state wants scheduled: delay in ticks from the
@@ -209,25 +212,108 @@ pub type Schedule = (usize, TickPriority);
 #[derive(Debug, Clone, Default)]
 struct BankStage {
     on_mask: u32,
-    /// Pending threshold ticks keyed by (generation, depowering).
-    pending: std::collections::BTreeMap<(u32, bool), u32>,
+    /// Pending threshold ticks in notice order. Each batch is the
+    /// set of thresholds noticed by one update (or one pulse
+    /// extension), and gets its own scheduler entry: merging batches
+    /// noticed at different times into one entry would move the
+    /// later thresholds to the earlier entry's queue position, where
+    /// a same-priority competitor scheduled between the two notices
+    /// would sample the merged output instead of the intermediate
+    /// one the original repeater layer exposed.
+    pending: std::collections::VecDeque<PendingBatch>,
+    next_batch_id: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingBatch {
+    id: u64,
+    due_gen: u32,
+    depowering: bool,
+    mask: u32,
 }
 
 impl BankStage {
     fn pending_mask(&self) -> u32 {
-        self.pending.values().fold(0, |acc, mask| acc | mask)
+        self.pending.iter().fold(0, |acc, batch| acc | batch.mask)
+    }
+
+    fn push_batch(&mut self, due_gen: u32, depowering: bool, mask: u32) -> u64 {
+        let id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.wrapping_add(1);
+        self.pending.push_back(PendingBatch {
+            id,
+            due_gen,
+            depowering,
+            mask,
+        });
+        id
     }
 }
 
-/// Shared scheduling bookkeeping for a staged LUT node: which
-/// (generation, priority) scheduler entries already exist, so each is
-/// only scheduled once even though many thresholds share it.
+/// One scheduler entry belonging to a staged LUT node. Entries are
+/// queued in schedule order so `tick` can fire exactly the batch
+/// whose entry came up, instead of every threshold due that tick.
+#[derive(Debug, Clone, Copy)]
+struct LutEntry {
+    due_gen: u32,
+    priority: u8,
+    /// Stage index and batch id; `None` for an externally scheduled
+    /// tick (the compile-time initial-state correction), which only
+    /// exposes the current internal output.
+    batch: Option<(usize, u64)>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct EntryBook {
-    scheduled: std::collections::BTreeSet<(u32, u8)>,
+    entries: std::collections::VecDeque<LutEntry>,
 }
 
 impl EntryBook {
+    fn schedule_batch(
+        &mut self,
+        schedules: &mut Vec<Schedule>,
+        tick_gen: u32,
+        due_gen: u32,
+        priority: TickPriority,
+        stage: usize,
+        batch_id: u64,
+    ) {
+        self.entries.push_back(LutEntry {
+            due_gen,
+            priority: priority as u8,
+            batch: Some((stage, batch_id)),
+        });
+        schedules.push((due_gen.wrapping_sub(tick_gen) as usize, priority));
+    }
+
+    /// Record a tick scheduled outside the state (compile-time
+    /// correction) so it does not consume a batch entry.
+    fn note_external(&mut self, due_gen: u32, priority: TickPriority) {
+        self.entries.push_back(LutEntry {
+            due_gen,
+            priority: priority as u8,
+            batch: None,
+        });
+    }
+
+    fn pop_due(&mut self, tick_gen: u32, priority: TickPriority) -> Option<LutEntry> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.due_gen == tick_gen && entry.priority == priority as u8)?;
+        self.entries.remove(pos)
+    }
+}
+
+/// Scheduling bookkeeping for sampled semantics, where one entry per
+/// (generation, priority) is enough: sampling reads the current
+/// input, so a second entry would sample the same value.
+#[derive(Debug, Clone, Default)]
+struct DedupBook {
+    scheduled: std::collections::BTreeSet<(u32, u8)>,
+}
+
+impl DedupBook {
     fn schedule(
         &mut self,
         schedules: &mut Vec<Schedule>,
@@ -248,8 +334,11 @@ impl EntryBook {
 /// Notice threshold crossings in one stage. `active(t)` says whether
 /// threshold `t` exists, `input_above(t)` whether the stage input
 /// currently exceeds it. Newly noticed thresholds are due next tick,
-/// split into depowering (`Higher`) and powering (`High`) entries.
+/// split into depowering (`Higher`) and powering (`High`) batches,
+/// one scheduler entry per batch (see `BankStage::pending`).
+#[allow(clippy::too_many_arguments)]
 fn notify_stage(
+    stage_index: usize,
     stage: &mut BankStage,
     book: &mut EntryBook,
     schedules: &mut Vec<Schedule>,
@@ -277,29 +366,55 @@ fn notify_stage(
     }
     let due = tick_gen.wrapping_add(1);
     if depower != 0 {
-        *stage.pending.entry((due, true)).or_default() |= depower;
-        book.schedule(schedules, tick_gen, due, TickPriority::Higher);
+        let id = stage.push_batch(due, true, depower);
+        book.schedule_batch(
+            schedules,
+            tick_gen,
+            due,
+            TickPriority::Higher,
+            stage_index,
+            id,
+        );
     }
     if power != 0 {
-        *stage.pending.entry((due, false)).or_default() |= power;
-        book.schedule(schedules, tick_gen, due, TickPriority::High);
+        let id = stage.push_batch(due, false, power);
+        book.schedule_batch(
+            schedules,
+            tick_gen,
+            due,
+            TickPriority::High,
+            stage_index,
+            id,
+        );
     }
 }
 
-/// Fire the thresholds of one stage due at (`tick_gen`, `depowering`).
-/// Returns whether any threshold fired. Pulse-extension reschedules
-/// are added to `schedules`.
+/// Fire one pending batch of a stage. `batch_id` selects the batch
+/// whose scheduler entry came up; `None` fires the oldest batch due
+/// at (`tick_gen`, `depowering`), for ticks scheduled outside the
+/// state. Returns whether a batch fired. Pulse-extension
+/// reschedules are added to `schedules` as their own batch/entry,
+/// at this tick's queue position, like the original repeater
+/// rescheduling itself.
+#[allow(clippy::too_many_arguments)]
 fn fire_stage(
+    stage_index: usize,
     stage: &mut BankStage,
     book: &mut EntryBook,
     schedules: &mut Vec<Schedule>,
     tick_gen: u32,
     depowering: bool,
+    batch_id: Option<u64>,
     input_above: impl Fn(u32) -> bool,
 ) -> bool {
-    let Some(due) = stage.pending.remove(&(tick_gen, depowering)) else {
+    let Some(pos) = stage.pending.iter().position(|batch| {
+        batch.due_gen == tick_gen
+            && batch.depowering == depowering
+            && batch_id.is_none_or(|id| batch.id == id)
+    }) else {
         return false;
     };
+    let due = stage.pending.remove(pos).unwrap().mask;
     let mut extension = 0u32;
     for t in 0..32 {
         let bit = 1 << t;
@@ -307,9 +422,9 @@ fn fire_stage(
             continue;
         }
         // A threshold that fires now must not also fire from a stale
-        // future entry (noticed earlier in this same tick).
-        for mask in stage.pending.values_mut() {
-            *mask &= !bit;
+        // future batch (noticed earlier in this same tick).
+        for batch in stage.pending.iter_mut() {
+            batch.mask &= !bit;
         }
         if stage.on_mask & bit != 0 {
             if !input_above(t) {
@@ -322,11 +437,18 @@ fn fire_stage(
             }
         }
     }
-    stage.pending.retain(|_, mask| *mask != 0);
+    stage.pending.retain(|batch| batch.mask != 0);
     if extension != 0 {
         let due = tick_gen.wrapping_add(1);
-        *stage.pending.entry((due, true)).or_default() |= extension;
-        book.schedule(schedules, tick_gen, due, TickPriority::Higher);
+        let id = stage.push_batch(due, true, extension);
+        book.schedule_batch(
+            schedules,
+            tick_gen,
+            due,
+            TickPriority::Higher,
+            stage_index,
+            id,
+        );
     }
     true
 }
@@ -339,25 +461,29 @@ fn fire_stage(
 struct SampledState {
     delay: u8,
     queue: std::collections::VecDeque<(u32, u8)>,
-    last_sampled: Option<(u8, u8)>,
+    /// Function value at the last sample. Only changes to this
+    /// value can ever become visible downstream, so input changes
+    /// that keep it (a cone whose output does not move) do not
+    /// schedule sampling ticks at all.
+    last_sampled_output: u8,
     output: u8,
-    book: EntryBook,
+    book: DedupBook,
 }
 
 impl SampledState {
-    fn new(delay: u8, input: (u8, u8), output: u8) -> SampledState {
+    fn new(delay: u8, _input: (u8, u8), output: u8) -> SampledState {
         SampledState {
             delay: delay.max(1),
             queue: Default::default(),
-            last_sampled: Some(input),
+            last_sampled_output: output,
             output,
             book: Default::default(),
         }
     }
 
-    fn update(&mut self, input: (u8, u8), tick_gen: u32) -> Vec<Schedule> {
+    fn update(&mut self, output: u8, tick_gen: u32) -> Vec<Schedule> {
         let mut schedules = Vec::new();
-        if self.last_sampled != Some(input) || !self.queue.is_empty() {
+        if self.last_sampled_output != output || !self.queue.is_empty() {
             self.book.schedule(
                 &mut schedules,
                 tick_gen,
@@ -376,10 +502,11 @@ impl SampledState {
         eval: impl Fn(u8, u8) -> u8,
     ) -> (u8, Vec<Schedule>) {
         self.book.fired(tick_gen, TickPriority::Normal);
-        if self.last_sampled != Some(input) {
-            self.last_sampled = Some(input);
+        let sampled_output = eval(input.0, input.1);
+        if self.last_sampled_output != sampled_output {
+            self.last_sampled_output = sampled_output;
             let due = tick_gen.wrapping_add(self.delay as u32 - 1);
-            self.queue.push_back((due, eval(input.0, input.1)));
+            self.queue.push_back((due, sampled_output));
         }
         while let Some(&(due, value)) = self.queue.front() {
             if due != tick_gen {
@@ -491,11 +618,26 @@ impl LutState {
         }
     }
 
+    /// Record the compile-time correction tick (due generation 1)
+    /// so it exposes the internal output without consuming a batch.
+    pub fn note_correction_tick(&mut self, priority: TickPriority) {
+        self.note_external_tick(1, priority);
+    }
+
+    /// Record a tick scheduled outside the state (saved world tick
+    /// landing on a hand-built LUT) so entry order stays aligned.
+    pub fn note_external_tick(&mut self, due_gen: u32, priority: TickPriority) {
+        if self.sampled.is_none() {
+            self.book.note_external(due_gen, priority);
+        }
+    }
+
     fn notify(&mut self, index: usize, external: u8, tick_gen: u32, schedules: &mut Vec<Schedule>) {
         let input = self.stage_input(index, external);
         let (stage, bank) = &mut self.stages[index];
         let contributions = stage.contributions;
         notify_stage(
+            index,
             bank,
             &mut self.book,
             schedules,
@@ -508,7 +650,7 @@ impl LutState {
 
     pub fn update(&mut self, input_power: u8, tick_gen: u32) -> Vec<Schedule> {
         if let Some(sampled) = &mut self.sampled {
-            return sampled.update((input_power, 0), tick_gen);
+            return sampled.update(self.table[input_power as usize], tick_gen);
         }
         let mut schedules = Vec::new();
         if !self.stages.is_empty() {
@@ -527,34 +669,57 @@ impl LutState {
             let table = self.table;
             return Some(sampled.tick((input_power, 0), tick_gen, |a, _| table[a as usize]));
         }
-        self.book.fired(tick_gen, priority);
+        // Staged LUTs only tick at Higher (depowering) and High
+        // (powering). A tick at any other priority can only come
+        // from a hand-built graph; treating it as powering would
+        // fire thresholds early, so just expose the output.
+        if priority != TickPriority::Higher && priority != TickPriority::High {
+            return Some((self.output(), Vec::new()));
+        }
         let depowering = priority == TickPriority::Higher;
         let mut schedules = Vec::new();
-        let mut fired_any = false;
-        for index in 0..self.stages.len() {
+        // Fire only the batch whose scheduler entry came up, so a
+        // same-priority competitor scheduled between two notices
+        // samples the intermediate output. An externally scheduled
+        // tick (initial-state correction) fires nothing; an unknown
+        // tick fires the oldest due batch so thresholds cannot stick.
+        let entry = self.book.pop_due(tick_gen, priority);
+        let target =
+            match entry {
+                Some(LutEntry {
+                    batch: Some((index, id)),
+                    ..
+                }) => Some((index, Some(id))),
+                Some(_) => None,
+                None => (0..self.stages.len())
+                    .find(|&index| {
+                        self.stages[index].1.pending.iter().any(|batch| {
+                            batch.due_gen == tick_gen && batch.depowering == depowering
+                        })
+                    })
+                    .map(|index| (index, None)),
+            };
+        if let Some((index, batch_id)) = target
+            && index < self.stages.len()
+        {
             let before = self.stage_output(index);
             let input = self.stage_input(index, input_power);
             let (_, bank) = &mut self.stages[index];
             let fired = fire_stage(
+                index,
                 bank,
                 &mut self.book,
                 &mut schedules,
                 tick_gen,
                 depowering,
+                batch_id,
                 |t| input as u32 > t,
             );
-            fired_any |= fired;
             if fired && self.stage_output(index) != before && index + 1 < self.stages.len() {
                 self.notify(index + 1, input_power, tick_gen, &mut schedules);
             }
         }
-        if fired_any {
-            Some((self.output(), schedules))
-        } else if schedules.is_empty() {
-            None
-        } else {
-            Some((self.output(), schedules))
-        }
+        Some((self.output(), schedules))
     }
 }
 
@@ -733,6 +898,20 @@ impl Lut2State {
         }
     }
 
+    /// Record the compile-time correction tick (due generation 1)
+    /// so it exposes the internal output without consuming a batch.
+    pub fn note_correction_tick(&mut self, priority: TickPriority) {
+        self.note_external_tick(1, priority);
+    }
+
+    /// Record a tick scheduled outside the state (saved world tick
+    /// landing on a hand-built LUT) so entry order stays aligned.
+    pub fn note_external_tick(&mut self, due_gen: u32, priority: TickPriority) {
+        if self.sampled.is_none() {
+            self.book.note_external(due_gen, priority);
+        }
+    }
+
     fn notify(
         &mut self,
         index: usize,
@@ -743,28 +922,37 @@ impl Lut2State {
     ) {
         let scalar = self.scalar_input(index);
         let thresholds = if index == 0 { 30 } else { 15 };
-        // Collect active/above first to avoid borrow conflicts.
-        let active: Vec<bool> = (0..thresholds)
-            .map(|t| self.threshold_active(index, t))
-            .collect();
-        let above: Vec<bool> = (0..thresholds)
-            .map(|t| self.threshold_above(index, t, input_a, input_b, scalar))
-            .collect();
+        // Collect active/above as masks first to avoid borrow
+        // conflicts (and per-update allocations).
+        let mut active = 0u32;
+        let mut above = 0u32;
+        for t in 0..thresholds {
+            if self.threshold_active(index, t) {
+                active |= 1 << t;
+            }
+            if self.threshold_above(index, t, input_a, input_b, scalar) {
+                above |= 1 << t;
+            }
+        }
         let bank = &mut self.stages[index].1;
         notify_stage(
+            index,
             bank,
             &mut self.book,
             schedules,
             tick_gen,
             thresholds,
-            |t| active[t as usize],
-            |t| above[t as usize],
+            |t| active & (1 << t) != 0,
+            |t| above & (1 << t) != 0,
         );
     }
 
     pub fn update(&mut self, input_a: u8, input_b: u8, tick_gen: u32) -> Vec<Schedule> {
-        if let Some(sampled) = &mut self.sampled {
-            return sampled.update((input_a, input_b), tick_gen);
+        if self.sampled.is_some() {
+            let output = self.eval(input_a, input_b);
+            if let Some(sampled) = &mut self.sampled {
+                return sampled.update(output, tick_gen);
+            }
         }
         let mut schedules = Vec::new();
         if !self.stages.is_empty() {
@@ -780,47 +968,74 @@ impl Lut2State {
         tick_gen: u32,
         priority: TickPriority,
     ) -> Option<(u8, Vec<Schedule>)> {
-        if let Some(sampled) = &mut self.sampled {
-            // Evaluate through a clone of the function to satisfy the
-            // borrow checker; formulas are Copy, tables are shared by
-            // the closure capturing the evaluated values instead.
-            let table: Box<[u8; 256]> = match &self.function {
-                Lut2Function::Formula(formula) => formula.table(),
-                Lut2Function::Table(table) => table.clone(),
-            };
-            return Some(sampled.tick((input_a, input_b), tick_gen, |a, b| {
-                table[a as usize * 16 + b as usize]
-            }));
+        if self.sampled.is_some() {
+            // Split borrows: evaluate through the function field
+            // while mutating the sampled state. (Cloning the table
+            // here made sampled LUTs slower than the cone they
+            // replaced.)
+            let Self {
+                function, sampled, ..
+            } = self;
+            let function = &*function;
+            if let Some(sampled) = sampled {
+                return Some(
+                    sampled.tick((input_a, input_b), tick_gen, |a, b| match function {
+                        Lut2Function::Formula(formula) => formula.eval(a, b),
+                        Lut2Function::Table(table) => table[a as usize * 16 + b as usize],
+                    }),
+                );
+            }
         }
-        self.book.fired(tick_gen, priority);
+        if priority != TickPriority::Higher && priority != TickPriority::High {
+            return Some((self.output(), Vec::new()));
+        }
         let depowering = priority == TickPriority::Higher;
         let mut schedules = Vec::new();
-        let mut fired_any = false;
-        for index in 0..self.stages.len() {
+        // Fire only the batch whose scheduler entry came up (see
+        // `LutState::tick`).
+        let entry = self.book.pop_due(tick_gen, priority);
+        let target =
+            match entry {
+                Some(LutEntry {
+                    batch: Some((index, id)),
+                    ..
+                }) => Some((index, Some(id))),
+                Some(_) => None,
+                None => (0..self.stages.len())
+                    .find(|&index| {
+                        self.stages[index].1.pending.iter().any(|batch| {
+                            batch.due_gen == tick_gen && batch.depowering == depowering
+                        })
+                    })
+                    .map(|index| (index, None)),
+            };
+        if let Some((index, batch_id)) = target
+            && index < self.stages.len()
+        {
             let before = self.stage_output(index);
             let scalar = self.scalar_input(index);
-            let above: Vec<bool> = (0..32)
-                .map(|t| self.threshold_above(index, t, input_a, input_b, scalar))
-                .collect();
+            let mut above = 0u32;
+            for t in 0..32 {
+                if self.threshold_above(index, t, input_a, input_b, scalar) {
+                    above |= 1 << t;
+                }
+            }
             let bank = &mut self.stages[index].1;
             let fired = fire_stage(
+                index,
                 bank,
                 &mut self.book,
                 &mut schedules,
                 tick_gen,
                 depowering,
-                |t| above[t as usize],
+                batch_id,
+                |t| above & (1 << t) != 0,
             );
-            fired_any |= fired;
             if fired && self.stage_output(index) != before && index + 1 < self.stages.len() {
                 self.notify(index + 1, input_a, input_b, tick_gen, &mut schedules);
             }
         }
-        if fired_any || !schedules.is_empty() {
-            Some((self.output(), schedules))
-        } else {
-            None
-        }
+        Some((self.output(), schedules))
     }
 }
 
@@ -884,10 +1099,11 @@ pub struct LoopGroupState {
     slots: Box<[u8]>,
     transform: [u8; 16],
     invert_period: u16,
-    /// Powers of the transform: `transform_powers[k]` is transform^k,
-    /// tabulated until it cycles (at most a few dozen tables of 16).
-    transform_powers: Vec<[u8; 16]>,
-    transform_cycle_start: usize,
+    /// Binary powers of the transform: `transform_pow2[k]` is
+    /// transform^(2^k). Exact for any tick count by composing bits;
+    /// no cycle-length assumption (a 16-value function's power
+    /// sequence need not cycle within any small bound).
+    transform_pow2: Vec<[u8; 16]>,
     /// Tape index -> write override for one effective generation.
     overrides: std::collections::BTreeMap<usize, LoopOverride>,
 }
@@ -932,26 +1148,21 @@ impl LoopOverride {
 }
 
 impl LoopGroupState {
-    pub fn new(slots: Box<[u8]>, transform: [u8; 16], invert_period: u16) -> LoopGroupState {
-        let identity: [u8; 16] = core::array::from_fn(|x| x as u8);
-        let mut powers = vec![identity];
-        let cycle_start = loop {
-            let last = *powers.last().unwrap();
-            let next: [u8; 16] = core::array::from_fn(|x| transform[last[x] as usize]);
-            if let Some(pos) = powers.iter().position(|power| *power == next) {
-                break pos;
-            }
-            powers.push(next);
-            if powers.len() > 512 {
-                break 0;
-            }
-        };
+    pub fn new(mut slots: Box<[u8]>, transform: [u8; 16], invert_period: u16) -> LoopGroupState {
+        for slot in slots.iter_mut() {
+            *slot = (*slot).min(15);
+        }
+        let transform = transform.map(|value| value.min(15));
+        let mut pow2 = vec![transform];
+        for _ in 1..32 {
+            let last = *pow2.last().unwrap();
+            pow2.push(core::array::from_fn(|x| last[last[x] as usize]));
+        }
         LoopGroupState {
             slots,
             transform,
             invert_period,
-            transform_powers: powers,
-            transform_cycle_start: cycle_start,
+            transform_pow2: pow2,
             overrides: Default::default(),
         }
     }
@@ -977,15 +1188,34 @@ impl LoopGroupState {
         self.slots.len()
     }
 
+    /// Whether every read port output is `value` forever (no writes
+    /// pending, transform fixes the value, all slots hold it). An
+    /// inverting ring flips written cells, so it is never constant
+    /// unless the value cannot flip.
+    pub fn is_constant(&self, value: u8) -> bool {
+        self.overrides.is_empty()
+            && self.transform[value.min(15) as usize] == value
+            && self.slots.iter().all(|slot| *slot == value)
+            && (self.invert_period == 0 || (value != 0 && value != 15))
+    }
+
     fn apply_transform(&self, value: u8, times: u32) -> u8 {
-        let times = times as usize;
-        let index = if times < self.transform_powers.len() {
-            times
-        } else {
-            let cycle = self.transform_powers.len() - self.transform_cycle_start;
-            self.transform_cycle_start + (times - self.transform_cycle_start) % cycle
-        };
-        self.transform_powers[index][value as usize]
+        let mut value = value.min(15);
+        if self
+            .transform
+            .iter()
+            .enumerate()
+            .all(|(x, y)| x as u8 == *y)
+        {
+            return value;
+        }
+        let mut times = times;
+        while times != 0 {
+            let bit = times.trailing_zeros() as usize;
+            value = self.transform_pow2[bit][value as usize];
+            times &= times - 1;
+        }
+        value
     }
 
     /// Value at ring position `offset` at generation `tick_gen`.
@@ -1219,6 +1449,20 @@ impl LoopState {
         self.write_offset.is_some()
     }
 
+    /// Priority at which this read port wakes when its output is
+    /// about to become `next` (currently `current`): comparator and
+    /// torch elements tick at Normal, repeater elements at Higher
+    /// when depowering and High when powering.
+    pub fn wake_priority(&self, next: u8, current: u8) -> TickPriority {
+        if self.comparator {
+            TickPriority::Normal
+        } else if next < current {
+            TickPriority::Higher
+        } else {
+            TickPriority::High
+        }
+    }
+
     /// Register a write noticed at `tick_gen`. Returns true the
     /// first time per generation, so the tape write and reader
     /// wakeups happen once per interval.
@@ -1279,35 +1523,24 @@ impl LoopState {
             return None;
         }
         let current = group.output_at(self.offset, tick_gen);
-        // Values repeat with the period up to transform cycling; scan
-        // a generous bound but wake at most 15 ticks out anyway.
-        let scan = group.period().saturating_mul(2).max(1);
-        for delay in 1..=scan {
+        // The scheduler queue is 16 deep, so a wakeup is at most 15
+        // ticks out anyway; scanning further only to learn the
+        // direction of a later change is wasted work (the priority
+        // of a no-change wakeup does not matter, it reschedules).
+        for delay in 1..=15usize {
             let output = group.output_at(self.offset, tick_gen.wrapping_add(delay as u32));
             if output != current {
-                let priority = if self.comparator {
-                    TickPriority::Normal
-                } else if output < current {
-                    TickPriority::Higher
-                } else {
-                    TickPriority::High
-                };
-                return Some((delay.min(15), priority));
+                return Some((delay, self.wake_priority(output, current)));
             }
         }
-        // No change within two periods: with a cycling transform the
-        // output may still change later; wake periodically to recheck
-        // if the transform is not identity on the current value.
-        if group.apply_transform(current, 1) != current {
-            return Some((
-                15,
-                if self.comparator {
-                    TickPriority::Normal
-                } else {
-                    TickPriority::High
-                },
-            ));
+        // No change within 15 ticks. Wake periodically to recheck
+        // unless the output is provably constant forever: every slot
+        // holds the current value, the transform fixes it, and no
+        // write overrides are pending.
+        if group.is_constant(current) {
+            None
+        } else {
+            Some((15, self.wake_priority(current, current)))
         }
-        None
     }
 }

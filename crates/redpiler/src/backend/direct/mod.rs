@@ -182,6 +182,7 @@ impl DirectBackend {
                 &mut self.lut_states.lut2,
                 &mut self.lut_states.loops,
                 &mut self.lut_states.loop_groups,
+                &self.lut_states.loop_readers,
                 self.tick_gen,
                 &mut self.nodes,
                 update,
@@ -718,6 +719,142 @@ mod tests {
         backend.tick();
         assert_eq!(backend.nodes[lut_id].output_power, 14);
     }
+    #[test]
+    fn lut_batches_keep_notice_order_against_facing_diode() {
+        // Layer A (threshold 5 -> 8) and B (threshold 10 -> 15)
+        // folded into one LUT feeding a facing-diode comparator C
+        // (High priority); source S also feeds C. Stepwise rise
+        // x: 0->7 (A noticed), S: 0->3 (C noticed), x: 7->15
+        // (B noticed). C must sample the intermediate 8, as it
+        // would between the two repeater ticks; merging A+B into
+        // one entry made C sample 15.
+        let mut contributions = [0u8; 15];
+        contributions[5] = 8;
+        contributions[10] = 15;
+        let table: [u8; 16] =
+            core::array::from_fn(|x| contributions.iter().take(x).copied().max().unwrap_or(0));
+        let mut graph = CompileGraph::default();
+        let source = graph.add_node(compile_node(
+            CompileNodeType::Comparator {
+                mode: ComparatorMode::Compare,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(false, 0),
+        ));
+        let other = graph.add_node(compile_node(
+            CompileNodeType::Comparator {
+                mode: ComparatorMode::Compare,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(false, 0),
+        ));
+        let lut = graph.add_node(compile_node(
+            CompileNodeType::AnalogLut1 {
+                table,
+                stages: vec![crate::compile_graph::Lut1Stage {
+                    base: 0,
+                    contributions,
+                    decay: 0,
+                }],
+                delay: 1,
+                sampled: false,
+            },
+            NodeState::comparator(false, 0),
+        ));
+        let sink = graph.add_node(compile_node(
+            CompileNodeType::Comparator {
+                mode: ComparatorMode::Compare,
+                far_input: None,
+                facing_diode: true,
+            },
+            NodeState::comparator(false, 0),
+        ));
+        graph.add_edge(source, lut, CompileLink::default(0));
+        graph.add_edge(lut, sink, CompileLink::default(0));
+        graph.add_edge(other, sink, CompileLink::default(0));
+        let mut backend = DirectBackend::default();
+        compile::compile(
+            &mut backend,
+            graph,
+            Vec::new(),
+            &CompilerOptions::default(),
+            Arc::new(TaskMonitor::default()),
+        );
+        let source_id = backend.nodes.get(0);
+        let other_id = backend.nodes.get(1);
+        let lut_id = backend.nodes.get(2);
+        let sink_id = backend.nodes.get(3);
+        backend.set_node(source_id, true, 7);
+        backend.set_node(other_id, true, 3);
+        backend.set_node(source_id, true, 15);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 15);
+        assert_eq!(backend.nodes[sink_id].output_power, 8);
+        backend.tick();
+        assert_eq!(backend.nodes[sink_id].output_power, 15);
+    }
+
+    #[test]
+    fn lut_initial_state_mismatch_self_repairs() {
+        // Identity LUT, source already 9, declared output 0: the
+        // correction tick repairs it next generation even though
+        // the input never changes.
+        let identity: [u8; 16] = core::array::from_fn(|x| x as u8);
+        let stage = crate::compile_graph::Lut1Stage {
+            base: 0,
+            contributions: core::array::from_fn(|a| a as u8 + 1),
+            decay: 0,
+        };
+        let mut graph = CompileGraph::default();
+        let source = graph.add_node(compile_node(
+            CompileNodeType::Comparator {
+                mode: ComparatorMode::Compare,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(true, 9),
+        ));
+        let lut = graph.add_node(compile_node(
+            CompileNodeType::AnalogLut1 {
+                table: identity,
+                stages: vec![stage],
+                delay: 1,
+                sampled: false,
+            },
+            NodeState::comparator(false, 0),
+        ));
+        graph.add_edge(source, lut, CompileLink::default(0));
+        let mut backend = DirectBackend::default();
+        compile::compile(
+            &mut backend,
+            graph,
+            Vec::new(),
+            &CompilerOptions::default(),
+            Arc::new(TaskMonitor::default()),
+        );
+        let lut_id = backend.nodes.get(1);
+        assert_eq!(backend.nodes[lut_id].output_power, 0);
+        backend.tick();
+        assert_eq!(backend.nodes[lut_id].output_power, 9);
+    }
+
+    #[test]
+    fn non_monotonic_analog_lut1_is_sampled_and_exact() {
+        // table[1] = 15, table[2] = 0 cannot be a repeater layer;
+        // the constructor must not produce stages that disagree
+        // with the table.
+        let mut table = [0u8; 16];
+        table[1] = 15;
+        let ty = CompileNodeType::analog_lut1(table);
+        assert!(ty.lut_invariant_ok());
+        assert!(matches!(
+            ty,
+            CompileNodeType::AnalogLut1 { sampled: true, .. }
+        ));
+    }
+
     #[test]
     fn loop_memory_rotates_lazily() {
         let mut graph = CompileGraph::default();

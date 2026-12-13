@@ -254,7 +254,7 @@ fn try_abstract_cone_ports(
 
     // Levelize: level(node) = level(predecessor) + delay(node) must
     // agree on every path (constants are available at every level).
-    let mut levels: FxHashMap<NodeIdx, u8> = FxHashMap::default();
+    let mut levels: FxHashMap<NodeIdx, u16> = FxHashMap::default();
     for &idx in &inputs {
         levels.insert(idx, 0);
     }
@@ -263,8 +263,8 @@ fn try_abstract_cone_ports(
     while !remaining.is_empty() {
         let mut progress = false;
         remaining.retain(|&idx| {
-            let delay = node_delay(&graph[idx].ty).unwrap();
-            let mut level: Option<u8> = None;
+            let delay = node_delay(&graph[idx].ty).unwrap() as u16;
+            let mut level: Option<u16> = None;
             for edge in graph.edges(idx, Direction::Incoming) {
                 let source = edge.source();
                 if graph[source].ty == NodeType::Constant && interior.contains(&source) {
@@ -277,14 +277,14 @@ fn try_abstract_cone_ports(
                 match level {
                     None => level = Some(candidate),
                     Some(existing) if existing != candidate => {
-                        level = Some(u8::MAX); // inconsistent marker
+                        level = Some(u16::MAX); // inconsistent marker
                     }
                     _ => {}
                 }
             }
             match level {
-                Some(u8::MAX) => {
-                    levels.insert(idx, u8::MAX);
+                Some(u16::MAX) => {
+                    levels.insert(idx, u16::MAX);
                     ordered.push(idx);
                     progress = true;
                     false
@@ -309,7 +309,7 @@ fn try_abstract_cone_ports(
             return false; // cycle
         }
     }
-    if levels.values().any(|level| *level == u8::MAX) {
+    if levels.values().any(|level| *level == u16::MAX) {
         return false;
     }
     ordered.sort_by_key(|idx| levels[idx]);
@@ -324,14 +324,26 @@ fn try_abstract_cone_ports(
     }
     let mut plans: Vec<OutputPlan> = Vec::new();
     for &out_idx in &outputs {
-        let mut delay: Option<u8> = None;
+        let mut delay: Option<u16> = None;
         let mut link_ty: Option<LinkType> = None;
         let mut external = false;
+        let mut cone_edges = 0usize;
         for edge in graph.edges(out_idx, Direction::Incoming) {
             let source = edge.source();
             if !interior.contains(&source) && !input_set.contains(&source) {
                 external = true; // external contribution to the sink stays
                 continue;
+            }
+            cone_edges += 1;
+            // Multiple branches merging at the output expose a
+            // transient maximum (e.g. a momentary zero when one
+            // branch falls before another rises in the same tick)
+            // that a single sampled LUT cannot reproduce; downstream
+            // state such as a lamp's delayed turn-off can observe
+            // the difference at tick boundaries. Only abstract
+            // single-edge outputs.
+            if cone_edges > 1 {
+                return false;
             }
             let source_level = levels[&source];
             match delay {
@@ -348,9 +360,10 @@ fn try_abstract_cone_ports(
         let (Some(delay), Some(link_ty)) = (delay, link_ty) else {
             return false;
         };
-        if delay == 0 {
+        if delay == 0 || delay > 255 {
             return false;
         }
+        let delay = delay as u8;
         plans.push(OutputPlan {
             idx: out_idx,
             delay,
@@ -386,11 +399,12 @@ fn try_abstract_cone_ports(
         }
         Some(values)
     };
-    for plan in &mut plans {
-        for &(a, b) in &combos {
-            let Some(values) = evaluate(graph, a, b) else {
-                return false;
-            };
+    // Evaluate each input combination once for all output plans.
+    for &(a, b) in &combos {
+        let Some(values) = evaluate(graph, a, b) else {
+            return false;
+        };
+        for plan in &mut plans {
             let mut delivered = 0u8;
             for edge in graph.edges(plan.idx, Direction::Incoming) {
                 let source = edge.source();
@@ -446,6 +460,17 @@ fn try_abstract_cone_ports(
                 })
             })
         };
+        // A type that distinguishes Empty from driven 0 cannot be
+        // verified by strength enumeration alone (there is no
+        // runtime Empty), so do not claim verification for it.
+        let respects = respects
+            && !graph[idx]
+                .annotations
+                .port
+                .as_ref()
+                .unwrap()
+                .signal_type
+                .has_empty();
         graph[idx].annotations.port.as_mut().unwrap().verified = Some(respects);
     }
 
@@ -612,6 +637,29 @@ mod tests {
                 break;
             }
         }
+        assert!(!try_abstract_cone(&mut graph));
+    }
+
+    #[test]
+    fn cone_with_multi_branch_output_is_rejected() {
+        // Two interior branches merging at the lamp expose a
+        // transient maximum a single sampled LUT cannot reproduce
+        // (found by fuzzing: a momentary zero schedules the lamp's
+        // delayed turn-off in the original but not after folding).
+        let (mut graph, _a, _b, lamp) = sub_cone(9, 5);
+        // The subtract stage (two inputs) feeds a second identity
+        // branch at the same level as the existing one.
+        let sub = graph
+            .node_indices()
+            .find(|idx| {
+                graph[*idx].annotations.port.is_none()
+                    && matches!(graph[*idx].ty, NodeType::Comparator { .. })
+                    && graph.neighbors(*idx, Direction::Incoming).count() == 2
+            })
+            .unwrap();
+        let extra = graph.add_node(comparator(ComparatorMode::Compare, 4));
+        graph.add_edge(sub, extra, CompileLink::default(0));
+        graph.add_edge(extra, lamp, CompileLink::default(0));
         assert!(!try_abstract_cone(&mut graph));
     }
 

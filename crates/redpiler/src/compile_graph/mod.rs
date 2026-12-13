@@ -200,11 +200,15 @@ impl Lut1Stage {
     pub fn eval(&self, input: u8) -> u8 {
         self.contributions
             .iter()
-            .take(input as usize)
-            .copied()
+            .take(input.min(15) as usize)
+            .map(|contribution| (*contribution).min(15))
             .max()
             .unwrap_or(0)
-            .max(self.base)
+            .max(self.base.min(15))
+    }
+
+    fn values_ok(&self) -> bool {
+        self.base <= 15 && self.decay <= 15 && self.contributions.iter().all(|value| *value <= 15)
     }
 
     /// The steady-state table of this stage.
@@ -230,13 +234,149 @@ pub enum Lut2Stage {
     Lut1(Lut1Stage),
 }
 
+impl Lut2Stage {
+    /// Steady-state output of this stage as a first stage.
+    pub fn eval(&self, a: u8, b: u8) -> u8 {
+        match self {
+            Lut2Stage::Contributions {
+                base,
+                contributions_a,
+                contributions_b,
+            } => (*base)
+                .min(15)
+                .max(
+                    contributions_a
+                        .iter()
+                        .take(a.min(15) as usize)
+                        .map(|value| (*value).min(15))
+                        .max()
+                        .unwrap_or(0),
+                )
+                .max(
+                    contributions_b
+                        .iter()
+                        .take(b.min(15) as usize)
+                        .map(|value| (*value).min(15))
+                        .max()
+                        .unwrap_or(0),
+                ),
+            Lut2Stage::ThresholdBank(table) => {
+                table[a.min(15) as usize * 16 + b.min(15) as usize].min(15)
+            }
+            Lut2Stage::Lut1(stage) => stage.eval(a),
+        }
+    }
+
+    fn values_ok(&self) -> bool {
+        match self {
+            Lut2Stage::Contributions {
+                base,
+                contributions_a,
+                contributions_b,
+            } => {
+                *base <= 15
+                    && contributions_a.iter().all(|value| *value <= 15)
+                    && contributions_b.iter().all(|value| *value <= 15)
+            }
+            Lut2Stage::ThresholdBank(table) => table.iter().all(|value| *value <= 15),
+            Lut2Stage::Lut1(stage) => stage.values_ok(),
+        }
+    }
+}
+
 impl NodeType {
+    /// Steady-state table of a staged `AnalogLut1` pipeline.
+    pub fn lut1_steady_table(stages: &[Lut1Stage]) -> Option<[u8; 16]> {
+        let (first, rest) = stages.split_first()?;
+        let mut table = first.table();
+        for stage in rest {
+            table = core::array::from_fn(|x| stage.eval(table[x].saturating_sub(stage.decay)));
+        }
+        Some(table)
+    }
+
+    /// Steady-state table of a staged `AnalogLut2` pipeline.
+    pub fn lut2_steady_table(stages: &[Lut2Stage]) -> Option<Box<[u8; 256]>> {
+        let (first, rest) = stages.split_first()?;
+        let mut table = Box::new([0u8; 256]);
+        for a in 0..16 {
+            for b in 0..16 {
+                table[a * 16 + b] = first.eval(a as u8, b as u8);
+            }
+        }
+        for stage in rest {
+            let Lut2Stage::Lut1(stage) = stage else {
+                return None;
+            };
+            for entry in table.iter_mut() {
+                *entry = stage.eval(entry.saturating_sub(stage.decay));
+            }
+        }
+        Some(table)
+    }
+
+    /// The LUT invariant every consumer relies on: sampled nodes
+    /// carry no stages; staged nodes have one stage per tick of
+    /// delay and their `table` is exactly the stages' steady-state
+    /// function. Runtime trusts the stages while SSSet analysis,
+    /// merging, composition, and RIL dump trust the table, so a
+    /// node violating this has two different truths. Non-LUT nodes
+    /// trivially satisfy it.
+    pub fn lut_invariant_ok(&self) -> bool {
+        match self {
+            NodeType::AnalogLut1 {
+                table,
+                stages,
+                delay,
+                sampled,
+            } => {
+                table.iter().all(|value| *value <= 15)
+                    && stages.iter().all(|stage| stage.values_ok())
+                    && if *sampled {
+                        *delay >= 1 && stages.is_empty()
+                    } else {
+                        *delay as usize == stages.len()
+                            && Self::lut1_steady_table(stages).as_ref() == Some(table)
+                    }
+            }
+            NodeType::AnalogLut2 {
+                table,
+                stages,
+                delay,
+                sampled,
+            } => {
+                table.iter().all(|value| *value <= 15)
+                    && stages.iter().all(|stage| stage.values_ok())
+                    && if *sampled {
+                        *delay >= 1 && stages.is_empty()
+                    } else {
+                        *delay as usize == stages.len()
+                            && Self::lut2_steady_table(stages).as_deref() == Some(table.as_ref())
+                    }
+            }
+            _ => true,
+        }
+    }
+
     /// Build an `AnalogLut1` from a steady-state table alone, deriving the
     /// virtual repeaters from the table's record highs. This reproduces
     /// short-pulse extension for the steps of the table, but not transient
     /// contributions of dominated repeaters; abstraction passes that know
     /// the original layer should supply exact `contributions` instead.
+    /// A non-monotonic table cannot be a repeater layer at all (stage
+    /// output is a maximum of contributions), so it becomes a sampled
+    /// node: exact steady state, comparator-like transients, instead
+    /// of a staged node whose stages silently disagree with its table.
     pub fn analog_lut1(table: [u8; 16]) -> NodeType {
+        let table = table.map(|value| value.min(15));
+        if table.windows(2).any(|pair| pair[1] < pair[0]) {
+            return NodeType::AnalogLut1 {
+                table,
+                stages: Vec::new(),
+                delay: 1,
+                sampled: true,
+            };
+        }
         let mut contributions = [0u8; 15];
         let mut highest = table[0];
         for (a, contribution) in contributions.iter_mut().enumerate() {
@@ -270,7 +410,10 @@ impl NodeType {
 
     /// Build an `AnalogLut2` from a steady-state table, with the
     /// threshold-bank transient semantics.
-    pub fn analog_lut2_table(table: Box<[u8; 256]>) -> NodeType {
+    pub fn analog_lut2_table(mut table: Box<[u8; 256]>) -> NodeType {
+        for entry in table.iter_mut() {
+            *entry = (*entry).min(15);
+        }
         NodeType::AnalogLut2 {
             stages: vec![Lut2Stage::ThresholdBank(table.clone())],
             table,
