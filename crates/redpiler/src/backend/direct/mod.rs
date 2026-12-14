@@ -5,6 +5,7 @@ mod compile;
 mod cpu_real;
 #[cfg(test)]
 mod fuzz_audit;
+mod jit;
 mod node;
 mod tick;
 mod update;
@@ -64,6 +65,12 @@ struct TickScheduler {
     /// Per-node scheduler pushes for hot/cold profiling; empty
     /// unless profiling is enabled (see `ProfilingConfig`).
     pushes_by_node: Vec<u32>,
+    /// Native JIT queue slots while compiled code is driving
+    /// the tick loop, as an address so the backend stays
+    /// `Send`; zero otherwise. Interpreted scheduling keeps
+    /// the slot for its queue in sync so native appends and
+    /// interpreted pushes never overwrite each other.
+    jit_slots: usize,
 }
 
 impl Default for TickScheduler {
@@ -75,6 +82,7 @@ impl Default for TickScheduler {
             pushes: 0,
             pops: 0,
             pushes_by_node: Vec::new(),
+            jit_slots: 0,
         }
     }
 }
@@ -135,9 +143,24 @@ impl TickScheduler {
         if let Some(count) = self.pushes_by_node.get_mut(node.index()) {
             *count = count.saturating_add(1);
         }
-        self.queues_deque[(self.pos + delay) % Self::NUM_QUEUES]
+        let index = (self.pos + delay) % Self::NUM_QUEUES;
+        self.queues_deque[index]
             .0
             .push(((node.index() as u32) << 2) | priority as u32);
+        if self.jit_slots != 0 {
+            let vec = &mut self.queues_deque[index].0;
+            // Safety: jit_slots points at the host slot array
+            // for the duration of the native call, and the
+            // caller synchronized native appends into the Vec
+            // before interpreted code could schedule.
+            unsafe {
+                *(self.jit_slots as *mut jit::QueueSlot).add(index) = jit::QueueSlot {
+                    ptr: vec.as_mut_ptr(),
+                    len: vec.len() as u64,
+                    cap: vec.capacity() as u64,
+                };
+            }
+        }
     }
 
     fn queues_this_tick(&mut self) -> Queues {
@@ -351,6 +374,21 @@ pub struct DirectBackend {
     lut_states: LutStates,
     counters: RuntimeCounters,
     profiling: crate::ProfilingConfig,
+    jit_config: crate::JitConfig,
+    jit_segments: Option<jit::CompiledSegments>,
+    jit_pending: Option<jit::PendingSegments>,
+    /// Active JIT context during a native tick call, so host
+    /// callbacks and boundary notifications reuse it, as an
+    /// address so the backend stays `Send`. Zero outside
+    /// native execution.
+    jit_ctx: usize,
+    /// 0 = measuring window, 1 = compiling, 2 = installed/failed.
+    jit_phase: u8,
+    jit_ticks: u64,
+    /// Predecessor links per node including constant sources
+    /// (which have no forward links), built at compile time only
+    /// when JIT is enabled.
+    jit_predecessors: Vec<Vec<(usize, u8, bool)>>,
     activity: Vec<NodeActivity>,
     /// Ticks since compile (or since the profiling window reset).
     profile_ticks: u64,
@@ -365,6 +403,498 @@ pub struct DirectBackend {
 impl DirectBackend {
     fn schedule_tick(&mut self, node_id: NodeId, delay: usize, priority: TickPriority) {
         self.scheduler.schedule_tick(node_id, delay, priority);
+    }
+
+    /// Tick-loop JIT lifecycle, driven at tick boundaries:
+    /// measure activity for the configured window, compile dense
+    /// hot segments asynchronously, install them when ready
+    /// within budget. Any failure leaves the interpreter running
+    /// everything.
+    fn jit_poll(&mut self) {
+        if !self.jit_config.enabled || self.jit_phase == 2 {
+            return;
+        }
+        if self.jit_phase == 1 {
+            match self.jit_pending.as_ref().map(|pending| pending.poll()) {
+                Some(jit::Poll::Ready(compiled)) => {
+                    debug!(
+                        "jit segments installed: {} segments, {} nodes, compiled in {:?}",
+                        compiled.segments,
+                        compiled.nodes.len(),
+                        compiled.compile_time
+                    );
+                    self.jit_segments = Some(compiled);
+                    self.jit_pending = None;
+                    self.jit_phase = 2;
+                    self.jit_drop_activity();
+                }
+                Some(jit::Poll::Failed) | None => {
+                    self.jit_pending = None;
+                    self.jit_phase = 2;
+                    self.jit_drop_activity();
+                }
+                Some(jit::Poll::Waiting) => {}
+            }
+            return;
+        }
+        self.jit_ticks += 1;
+        if self.jit_ticks < self.jit_config.window_ticks {
+            return;
+        }
+        let segments = self.jit_select_segments(false);
+        if segments.is_empty() {
+            self.jit_phase = 2;
+            self.jit_drop_activity();
+            return;
+        }
+        self.jit_pending = Some(jit::PendingSegments::spawn(
+            segments,
+            Self::node_layout(),
+            jit_host_tick,
+            jit_host_notify,
+            jit_host_grow,
+            self.jit_config.compile_budget_ms,
+        ));
+        self.jit_phase = 1;
+    }
+
+    /// Activity recording is only needed until segment
+    /// selection finishes; dropping it removes the per-event
+    /// increments from both execution paths. Profiling keeps
+    /// its own recording.
+    fn jit_drop_activity(&mut self) {
+        if !self.profiling.enabled {
+            self.activity.clear();
+            self.scheduler.pushes_by_node.clear();
+        }
+    }
+
+    fn node_layout() -> jit::NodeLayout {
+        let node = Node {
+            ty: NodeType::Wire,
+            default_inputs: Default::default(),
+            side_inputs: Default::default(),
+            fwd_link_range: Default::default(),
+            is_io: false,
+            powered: false,
+            locked: false,
+            output_power: 0,
+            changed: false,
+            pending_tick: false,
+        };
+        let base = &node as *const Node as usize;
+        let offset = |ptr: *const bool| ptr as usize - base;
+        jit::NodeLayout {
+            stride: std::mem::size_of::<Node>(),
+            output_power: offset(&node.output_power as *const u8 as *const bool),
+            powered: offset(&node.powered),
+            locked: offset(&node.locked),
+            changed: offset(&node.changed),
+            pending_tick: offset(&node.pending_tick),
+            default_counts: offset(node.default_inputs.ss_counts.as_ptr() as *const bool),
+            side_counts: offset(node.side_inputs.ss_counts.as_ptr() as *const bool),
+        }
+    }
+
+    fn jit_eligible(&self, index: usize) -> bool {
+        matches!(
+            self.nodes.inner()[index].ty,
+            NodeType::Comparator { .. } | NodeType::Torch | NodeType::Repeater { .. }
+        )
+    }
+
+    fn jit_node_spec(&self, index: usize, in_segment: &[bool]) -> jit::JitNodeSpec {
+        let node = &self.nodes.inner()[index];
+        let kind = match node.ty {
+            NodeType::Comparator {
+                mode,
+                far_input,
+                facing_diode,
+            } => jit::JitKind::Comparator {
+                mode,
+                far: far_input.map(|far| far.get()),
+                facing_diode,
+            },
+            NodeType::Torch => jit::JitKind::Torch,
+            NodeType::Repeater {
+                delay,
+                facing_diode,
+            } => jit::JitKind::Repeater {
+                delay,
+                facing_diode,
+            },
+            _ => unreachable!("jit spec for ineligible node"),
+        };
+        let links = self
+            .forward_links
+            .get(&node.fwd_link_range)
+            .iter()
+            .map(|link| {
+                let target = link.node().index();
+                jit::JitLink {
+                    target,
+                    distance: link.ss(),
+                    side: link.side(),
+                    target_kind: node_kind_index(&self.nodes.inner()[target].ty) as u8,
+                    target_in_segment: in_segment.get(target).copied().unwrap_or(false),
+                }
+            })
+            .collect();
+        jit::JitNodeSpec { index, kind, links }
+    }
+
+    /// Select dense hot segments. With `force_all`, every
+    /// eligible node is chunked into segments (tests and
+    /// benchmarks); otherwise clusters grow from the hottest
+    /// eligible nodes through hot eligible neighbours and must
+    /// pass the size and internal-edge density gates, because
+    /// sparse-density segments lose to boundary callbacks.
+    fn jit_select_segments(&self, force_all: bool) -> Vec<Vec<jit::JitNodeSpec>> {
+        let total = self.nodes.inner().len();
+        if force_all {
+            let eligible: Vec<usize> = (0..total)
+                .filter(|&index| self.jit_eligible(index))
+                .take(self.jit_config.max_nodes)
+                .collect();
+            let mut in_segment = vec![false; total];
+            for &index in &eligible {
+                in_segment[index] = true;
+            }
+            return eligible
+                .chunks(self.jit_config.segment_size)
+                .map(|chunk| {
+                    chunk
+                        .iter()
+                        .map(|&index| self.jit_node_spec(index, &in_segment))
+                        .collect()
+                })
+                .collect();
+        }
+        let window = self.jit_ticks.max(1);
+        let events = |index: usize| -> u64 {
+            self.activity.get(index).map_or(0, |activity| {
+                activity.updates as u64 + activity.ticks as u64
+            })
+        };
+        let hot = |index: usize| -> bool {
+            self.jit_eligible(index)
+                && events(index) * 1000 >= self.jit_config.hot_rate_per_1000 * window
+        };
+        // Grow clusters from the hottest eligible nodes through
+        // eligible neighbours. Selection runs inside one tick,
+        // so it must stay cheap even when thousands of nodes are
+        // hot: membership uses generation stamps instead of a
+        // fresh boolean array per seed, the frontier picks its
+        // hottest entry by linear scan, and failed seeds are
+        // capped.
+        let total_ticks: u64 = self
+            .activity
+            .iter()
+            .map(|activity| activity.ticks as u64)
+            .sum();
+        let mut assigned = vec![false; total];
+        let mut tried = vec![false; total];
+        let mut in_cluster_stamp = vec![0u32; total];
+        let mut in_frontier_stamp = vec![0u32; total];
+        let mut generation = 0u32;
+        let mut segments: Vec<Vec<usize>> = Vec::new();
+        let mut compiled_nodes = 0usize;
+        let mut failed_seeds = 0usize;
+        let mut seeds: Vec<usize> = (0..total).filter(|&index| hot(index)).collect();
+        seeds.sort_by_key(|&index| std::cmp::Reverse(events(index)));
+        for seed in seeds {
+            if segments.len() >= self.jit_config.max_segments
+                || compiled_nodes >= self.jit_config.max_nodes
+                || failed_seeds >= 64
+            {
+                break;
+            }
+            if assigned[seed] || tried[seed] {
+                continue;
+            }
+            generation += 1;
+            if generation == u32::MAX {
+                in_cluster_stamp.fill(0);
+                in_frontier_stamp.fill(0);
+                generation = 1;
+            }
+            let cap = self
+                .jit_config
+                .segment_size
+                .min(self.jit_config.max_nodes - compiled_nodes);
+            let mut cluster: Vec<usize> = vec![seed];
+            in_cluster_stamp[seed] = generation;
+            let mut frontier: Vec<usize> = Vec::new();
+            let push_neighbours = |index: usize,
+                                   frontier: &mut Vec<usize>,
+                                   in_cluster_stamp: &[u32],
+                                   in_frontier_stamp: &mut [u32],
+                                   assigned: &[bool]| {
+                if let Some(predecessors) = self.jit_predecessors.get(index) {
+                    for &(from, _, _) in predecessors {
+                        if self.jit_eligible(from)
+                            && in_cluster_stamp[from] != generation
+                            && in_frontier_stamp[from] != generation
+                            && !assigned[from]
+                        {
+                            in_frontier_stamp[from] = generation;
+                            frontier.push(from);
+                        }
+                    }
+                }
+                let node = &self.nodes.inner()[index];
+                for link in self.forward_links.get(&node.fwd_link_range) {
+                    let target = link.node().index();
+                    if self.jit_eligible(target)
+                        && in_cluster_stamp[target] != generation
+                        && in_frontier_stamp[target] != generation
+                        && !assigned[target]
+                    {
+                        in_frontier_stamp[target] = generation;
+                        frontier.push(target);
+                    }
+                }
+            };
+            push_neighbours(
+                seed,
+                &mut frontier,
+                &in_cluster_stamp,
+                &mut in_frontier_stamp,
+                &assigned,
+            );
+            while cluster.len() < cap && !frontier.is_empty() {
+                let hottest = frontier
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, &index)| events(index))
+                    .map(|(position, _)| position)
+                    .unwrap_or(0);
+                let next = frontier.swap_remove(hottest);
+                if in_cluster_stamp[next] == generation || assigned[next] {
+                    continue;
+                }
+                in_cluster_stamp[next] = generation;
+                cluster.push(next);
+                push_neighbours(
+                    next,
+                    &mut frontier,
+                    &in_cluster_stamp,
+                    &mut in_frontier_stamp,
+                    &assigned,
+                );
+            }
+            // Density gate: internal directed edges over all
+            // edges incident to the cluster (internal edges
+            // counted once, external in/out edges once each).
+            let mut internal = 0usize;
+            let mut external = 0usize;
+            for &index in &cluster {
+                let node = &self.nodes.inner()[index];
+                for link in self.forward_links.get(&node.fwd_link_range) {
+                    if in_cluster_stamp[link.node().index()] == generation {
+                        internal += 1;
+                    } else {
+                        external += 1;
+                    }
+                }
+                if let Some(predecessors) = self.jit_predecessors.get(index) {
+                    for &(from, _, _) in predecessors {
+                        if in_cluster_stamp[from] != generation {
+                            external += 1;
+                        }
+                    }
+                }
+            }
+            let incident = internal + external;
+            let density_ok = incident == 0
+                || (internal as u64) * 1000 >= self.jit_config.density_per_mille * incident as u64;
+            let cluster_ticks: u64 = cluster
+                .iter()
+                .map(|&index| {
+                    self.activity
+                        .get(index)
+                        .map_or(0, |activity| activity.ticks as u64)
+                })
+                .sum();
+            let tick_rate_ok = cluster_ticks * 1000
+                >= self.jit_config.tick_rate_per_1000 * window * cluster.len() as u64;
+            let coverage_ok = total_ticks == 0
+                || cluster_ticks * 1000 >= self.jit_config.coverage_per_mille * total_ticks;
+            let events_ok =
+                cluster_ticks * 1000 >= self.jit_config.min_tick_events_per_1000 * window;
+            if cluster.len() < self.jit_config.min_segment_nodes
+                || !density_ok
+                || !tick_rate_ok
+                || !coverage_ok
+                || !events_ok
+            {
+                tried[seed] = true;
+                failed_seeds += 1;
+                continue;
+            }
+            for &index in &cluster {
+                assigned[index] = true;
+            }
+            compiled_nodes += cluster.len();
+            segments.push(cluster);
+        }
+        let mut in_segment = vec![false; total];
+        for segment in &segments {
+            for &index in segment {
+                in_segment[index] = true;
+            }
+        }
+        segments
+            .into_iter()
+            .map(|segment| {
+                segment
+                    .into_iter()
+                    .map(|index| self.jit_node_spec(index, &in_segment))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Compile and install segments synchronously, selecting
+    /// every eligible node up to the cap. Test and benchmark
+    /// hook; production selection is asynchronous and
+    /// activity-driven. Returns the compiled node count, 0 on
+    /// failure.
+    pub fn jit_force_compile_sync(&mut self) -> usize {
+        let segments = self.jit_select_segments(true);
+        match jit::compile_segments(
+            segments,
+            Self::node_layout(),
+            jit_host_tick,
+            jit_host_notify,
+            jit_host_grow,
+        ) {
+            Some(compiled) => {
+                let size = compiled.nodes.len();
+                self.jit_segments = Some(compiled);
+                self.jit_phase = 2;
+                size
+            }
+            None => 0,
+        }
+    }
+
+    pub fn jit_segment_nodes(&self) -> usize {
+        self.jit_segments
+            .as_ref()
+            .map(|compiled| compiled.nodes.len())
+            .unwrap_or(0)
+    }
+
+    pub fn jit_compile_time(&self) -> Option<std::time::Duration> {
+        self.jit_segments
+            .as_ref()
+            .map(|compiled| compiled.compile_time)
+    }
+
+    /// Build the shared context for one native call. `slots`
+    /// must outlive the call; queue slot contents are copied
+    /// from the scheduler and synchronized back afterwards.
+    fn jit_build_ctx(
+        &mut self,
+        slots: &mut [jit::QueueSlot; TickScheduler::NUM_QUEUES],
+        queue: *const u32,
+        queue_len: u64,
+        max_delay: usize,
+        reserve: usize,
+    ) -> jit::JitCtx {
+        // Only slots compiled code can append to need copying;
+        // the rest stay default and are never read natively.
+        for delay in 1..=max_delay {
+            let index = (self.scheduler.pos + delay) % TickScheduler::NUM_QUEUES;
+            let vec = &mut self.scheduler.queues_deque[index].0;
+            if vec.capacity() < vec.len() + reserve {
+                vec.reserve(reserve);
+            }
+            slots[index] = jit::QueueSlot {
+                ptr: vec.as_mut_ptr(),
+                len: vec.len() as u64,
+                cap: vec.capacity() as u64,
+            };
+        }
+        jit::JitCtx {
+            nodes: self.nodes.inner_mut().as_mut_ptr() as *mut u8,
+            queue,
+            queue_len,
+            slots: slots.as_mut_ptr(),
+            sched_pos: self.scheduler.pos as u64,
+            max_delay: max_delay as u64,
+            pending: &mut self.scheduler.pending as *mut usize as *mut u64,
+            pushes: &mut self.scheduler.pushes,
+            tick_nodes: self.counters.tick_nodes.as_mut_ptr(),
+            updates: self.counters.updates.as_mut_ptr(),
+            notifications: &mut self.counters.notifications,
+            activity: if self.activity.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                self.activity.as_mut_ptr() as *mut u32
+            },
+            pushes_by_node: if self.scheduler.pushes_by_node.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                self.scheduler.pushes_by_node.as_mut_ptr()
+            },
+            host: self as *mut DirectBackend as *mut std::ffi::c_void,
+            dirty_mask: 0,
+        }
+    }
+
+    /// Copy native queue-slot lengths back into the scheduler
+    /// `Vec`s after a native call. Only slots compiled code can
+    /// append to (delays 1..=max_delay) are synchronized; other
+    /// slots may have grown through host callbacks (loop-memory
+    /// wakes schedule up to 63 ticks out) and their slot copies
+    /// are stale.
+    fn jit_sync_slots(
+        &mut self,
+        slots: &[jit::QueueSlot; TickScheduler::NUM_QUEUES],
+        max_delay: usize,
+    ) {
+        for delay in 1..=max_delay {
+            let index = (self.scheduler.pos + delay) % TickScheduler::NUM_QUEUES;
+            let slot = &slots[index];
+            let vec = &mut self.scheduler.queues_deque[index].0;
+            debug_assert!(slot.len as usize <= vec.capacity());
+            // Safety: compiled code appended packed entries
+            // within the reserved capacity and reported the new
+            // length; entries are plain u32.
+            unsafe { vec.set_len(slot.len as usize) };
+        }
+    }
+
+    /// Run one segment node's update decision from interpreted
+    /// code (boundary notification; input counts already
+    /// maintained by the caller).
+    fn jit_eval_update(&mut self, node_index: usize) {
+        if self.jit_ctx != 0 {
+            let compiled = self
+                .jit_segments
+                .as_ref()
+                .expect("jit ctx without segments");
+            // Safety: the active context points at live backend
+            // state for the duration of the native tick call.
+            unsafe { compiled.eval_update(self.jit_ctx as *mut jit::JitCtx, node_index) };
+            return;
+        }
+        let Some(compiled) = self.jit_segments.clone() else {
+            return;
+        };
+        let mut slots = [jit::QueueSlot::default(); TickScheduler::NUM_QUEUES];
+        let mut ctx = self.jit_build_ctx(&mut slots, std::ptr::null(), 0, compiled.max_delay, 1);
+        let previous = self.jit_ctx;
+        self.jit_ctx = &mut ctx as *mut jit::JitCtx as usize;
+        self.scheduler.jit_slots = slots.as_mut_ptr() as usize;
+        // Safety: ctx and slots outlive the call and point at
+        // this backend's live state.
+        unsafe { compiled.eval_update(&mut ctx, node_index) };
+        self.scheduler.jit_slots = 0;
+        self.jit_ctx = previous;
+        self.jit_sync_slots(&slots, compiled.max_delay);
     }
 
     pub fn counters(&self) -> RuntimeCounters {
@@ -591,7 +1121,13 @@ impl DirectBackend {
         node.powered = powered;
         node.output_power = new_power;
 
-        for forward_link in self.forward_links.get(&node.fwd_link_range) {
+        // Raw slice: forward links are immutable after compile,
+        // and the loop body needs `&mut self` for boundary JIT
+        // evaluation, which a borrowed slice would forbid.
+        let links = self.forward_links.get(&node.fwd_link_range);
+        let links: &[node::ForwardLink] =
+            unsafe { std::slice::from_raw_parts(links.as_ptr(), links.len()) };
+        for forward_link in links {
             self.counters.notifications += 1;
             if matches!(
                 self.nodes[forward_link.node()].ty,
@@ -653,6 +1189,28 @@ impl DirectBackend {
             if let Some(activity) = self.activity.get_mut(update.index()) {
                 activity.updates = activity.updates.saturating_add(1);
             }
+            if self
+                .jit_segments
+                .as_ref()
+                .is_some_and(|compiled| {
+                    compiled
+                        .position
+                        .get(update.index())
+                        .is_some_and(|&pos| pos >= 0)
+                })
+                // Comparator/torch update decisions early-return
+                // while a tick is pending (repeaters still need
+                // locking maintenance), so most boundary
+                // notifications need no native call at all.
+                && (matches!(self.nodes[update].ty, NodeType::Repeater { .. })
+                    || !self.nodes[update].pending_tick)
+            {
+                // Boundary notification into a segment: counts
+                // and counters are already maintained above; the
+                // compiled update decision runs natively.
+                self.jit_eval_update(update.index());
+                continue;
+            }
             update::update_node(
                 &mut self.scheduler,
                 &mut self.noteblock_info,
@@ -709,6 +1267,11 @@ impl JITBackend for DirectBackend {
         self.activity.clear();
         self.profile_ticks = 0;
         self.tick_gen = 0;
+        self.jit_segments = None;
+        self.jit_pending = None;
+        self.jit_phase = 0;
+        self.jit_ticks = 0;
+        self.jit_ctx = 0;
     }
 
     fn on_use_block(&mut self, pos: BlockPos) {
@@ -741,6 +1304,7 @@ impl JITBackend for DirectBackend {
     }
 
     fn tick(&mut self) {
+        self.jit_poll();
         if self.profiling.enabled {
             if self.profiling.window_ticks > 0 && self.profile_ticks >= self.profiling.window_ticks
             {
@@ -751,9 +1315,34 @@ impl JITBackend for DirectBackend {
         self.tick_gen = self.tick_gen.wrapping_add(1);
         let mut queues = self.scheduler.queues_this_tick();
 
-        queues.drain_each(|node_id, priority| {
-            self.tick_node(node_id, priority);
-        });
+        if let Some(compiled) = self.jit_segments.clone() {
+            // Compiled code drives the tick loop in exact
+            // priority/schedule order; non-segment nodes call
+            // back into `tick_node`.
+            let mut slots = [jit::QueueSlot::default(); TickScheduler::NUM_QUEUES];
+            let mut ctx = self.jit_build_ctx(
+                &mut slots,
+                queues.0.as_ptr(),
+                queues.0.len() as u64,
+                compiled.max_delay,
+                compiled.reserve,
+            );
+            let previous = self.jit_ctx;
+            self.jit_ctx = &mut ctx as *mut jit::JitCtx as usize;
+            self.scheduler.jit_slots = slots.as_mut_ptr() as usize;
+            // Safety: ctx, slots and the queue outlive the call
+            // and point at this backend's live state; compiled
+            // code was built for these node indices and layout.
+            unsafe { compiled.run_tick(&mut ctx) };
+            self.scheduler.jit_slots = 0;
+            self.jit_ctx = previous;
+            self.jit_sync_slots(&slots, compiled.max_delay);
+            queues.0.clear();
+        } else {
+            queues.drain_each(|node_id, priority| {
+                self.tick_node(node_id, priority);
+            });
+        }
 
         self.scheduler.end_tick(queues);
     }
@@ -801,6 +1390,162 @@ impl JITBackend for DirectBackend {
 
     fn has_pending_ticks(&self) -> bool {
         self.scheduler.has_pending_ticks()
+    }
+}
+
+/// Synchronize native queue slots with the scheduler `Vec`s
+/// around a host callback: expose native appends to the `Vec`s
+/// before interpreted code may schedule, then refresh slot
+/// pointers/lengths/capacities afterwards.
+fn jit_sync_slots_around<F: FnOnce(&mut DirectBackend)>(
+    backend: &mut DirectBackend,
+    ctx: *mut jit::JitCtx,
+    f: F,
+) {
+    // Safety: ctx is the active context built by the host for
+    // this native call; slots point at the host's slot array.
+    // Only slots compiled code appended to (dirty mask) need
+    // their lengths exposed to the scheduler Vecs before
+    // interpreted code may schedule into them. Interpreted
+    // scheduling keeps slots in sync itself (see
+    // `TickScheduler::schedule_tick`), and native appends
+    // during the callback set the mask again for the next sync.
+    unsafe {
+        let mask = (*ctx).dirty_mask;
+        if mask != 0 {
+            (*ctx).dirty_mask = 0;
+            let slots = (*ctx).slots;
+            for (index, queue) in backend.scheduler.queues_deque.iter_mut().enumerate() {
+                if mask & (1u64 << index) != 0 {
+                    let len = (*slots.add(index)).len as usize;
+                    queue.0.set_len(len);
+                }
+            }
+        }
+    }
+    f(backend);
+}
+
+fn jit_backend<'a>(ctx: *mut jit::JitCtx) -> &'a mut DirectBackend {
+    // Safety: ctx.host is the backend that built the context,
+    // valid for the duration of the native call, and callbacks
+    // run on the same thread as the caller.
+    unsafe { &mut *((*ctx).host as *mut DirectBackend) }
+}
+
+/// Host callback: tick a non-segment node through the exact
+/// interpreter path.
+unsafe extern "C" fn jit_host_tick(ctx: *mut jit::JitCtx, node: u32, priority: u32) {
+    let backend = jit_backend(ctx);
+    let priority = TickScheduler::priorities()[priority as usize & 0b11];
+    jit_sync_slots_around(backend, ctx, |backend| {
+        // Safety: queue entries are packed from a NodeId.
+        let node_id = unsafe { NodeId::from_index(node as usize) };
+        backend.tick_node(node_id, priority);
+    });
+}
+
+/// Host callback: notify a non-segment target of a segment
+/// node's output change. Mirrors the link handling in
+/// `DirectBackend::set_node` (the notification counter was
+/// already incremented by compiled code).
+unsafe extern "C" fn jit_host_notify(
+    ctx: *mut jit::JitCtx,
+    _from: u32,
+    to: u32,
+    side: u32,
+    distance: u32,
+    old_power: u32,
+    new_power: u32,
+) {
+    let backend = jit_backend(ctx);
+    jit_sync_slots_around(backend, ctx, |backend| {
+        // Safety: link targets are backend node indices.
+        let update = unsafe { NodeId::from_index(to as usize) };
+        let (old_power, new_power) = (old_power as u8, new_power as u8);
+        if matches!(backend.nodes[update].ty, NodeType::TypedLut { .. }) {
+            if old_power == new_power {
+                return;
+            }
+            backend.counters.updates[node_kind_index(&NodeType::TypedLut { lut_id: 0 })] += 1;
+            if let Some(activity) = backend.activity.get_mut(update.index()) {
+                activity.updates = activity.updates.saturating_add(1);
+            }
+            update::update_node(
+                &mut backend.scheduler,
+                &mut backend.noteblock_info,
+                &mut backend.lut_states.lut1,
+                &mut backend.lut_states.lut2,
+                &mut backend.lut_states.typed_lut,
+                &mut backend.lut_states.loops,
+                &mut backend.lut_states.loop_groups,
+                &backend.lut_states.loop_readers,
+                backend.tick_gen,
+                &mut backend.nodes,
+                update,
+                Some((distance as u8, new_power)),
+            );
+            return;
+        }
+        let old_decayed = old_power.saturating_sub(distance as u8);
+        let new_decayed = new_power.saturating_sub(distance as u8);
+        if old_decayed == new_decayed {
+            return;
+        }
+        {
+            let update_ref = &mut backend.nodes[update];
+            let inputs = if side != 0 {
+                &mut update_ref.side_inputs
+            } else {
+                &mut update_ref.default_inputs
+            };
+            if let Some(count) = inputs.ss_counts.get_mut(old_decayed as usize) {
+                *count = count.saturating_sub(1);
+            }
+            if let Some(count) = inputs.ss_counts.get_mut(new_decayed as usize) {
+                *count = count.saturating_add(1);
+            }
+        }
+        backend.counters.updates[node_kind_index(&backend.nodes[update].ty)] += 1;
+        if let Some(activity) = backend.activity.get_mut(update.index()) {
+            activity.updates = activity.updates.saturating_add(1);
+        }
+        update::update_node(
+            &mut backend.scheduler,
+            &mut backend.noteblock_info,
+            &mut backend.lut_states.lut1,
+            &mut backend.lut_states.lut2,
+            &mut backend.lut_states.typed_lut,
+            &mut backend.lut_states.loops,
+            &mut backend.lut_states.loop_groups,
+            &backend.lut_states.loop_readers,
+            backend.tick_gen,
+            &mut backend.nodes,
+            update,
+            None,
+        );
+    });
+}
+
+/// Host callback: append a packed entry to a full queue slot.
+/// Pending/push counters were already incremented by compiled
+/// code.
+unsafe extern "C" fn jit_host_grow(ctx: *mut jit::JitCtx, slot: u32, packed: u32) {
+    let backend = jit_backend(ctx);
+    let index = slot as usize % TickScheduler::NUM_QUEUES;
+    // Safety: ctx.slots is the host slot array for this call.
+    let slots = unsafe { (*ctx).slots };
+    let vec = &mut backend.scheduler.queues_deque[index].0;
+    // Safety: expose native appends before pushing.
+    unsafe { vec.set_len((*slots.add(index)).len as usize) };
+    vec.push(packed);
+    // Safety: refresh the slot after possible reallocation.
+    unsafe {
+        *slots.add(index) = jit::QueueSlot {
+            ptr: vec.as_mut_ptr(),
+            len: vec.len() as u64,
+            cap: vec.capacity() as u64,
+        };
     }
 }
 

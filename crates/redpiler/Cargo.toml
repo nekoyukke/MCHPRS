@@ -12,7 +12,18 @@ repository.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+# Hybrid JIT for hot comparator/torch/repeater clusters
+# (Cranelift). Runtime opt-in via server config; the feature
+# only controls whether the code generator is linked in.
+jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
+
 [dependencies]
+cranelift-codegen = { version = "0.118", optional = true }
+cranelift-frontend = { version = "0.118", optional = true }
+cranelift-jit = { version = "0.118", optional = true }
+cranelift-module = { version = "0.118", optional = true }
+cranelift-native = { version = "0.118", optional = true }
 mchprs_blocks = { path = "../blocks" }
 mchprs_world = { path = "../world" }
 mchprs_redstone = { path = "../redstone" }

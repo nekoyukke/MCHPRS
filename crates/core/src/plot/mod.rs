@@ -735,6 +735,20 @@ impl Plot {
             crate::config::CONFIG.redpiler_profiling_top_n,
             crate::config::CONFIG.redpiler_profiling_window_ticks,
         );
+        options.jit = mchprs_redpiler::JitConfig::from_config_values(
+            crate::config::CONFIG.redpiler_jit_enabled,
+            crate::config::CONFIG.redpiler_jit_window_ticks,
+            crate::config::CONFIG.redpiler_jit_hot_rate_per_1000,
+            crate::config::CONFIG.redpiler_jit_max_nodes,
+            crate::config::CONFIG.redpiler_jit_segment_size,
+            crate::config::CONFIG.redpiler_jit_max_segments,
+            crate::config::CONFIG.redpiler_jit_density_per_mille,
+            crate::config::CONFIG.redpiler_jit_min_segment_nodes,
+            crate::config::CONFIG.redpiler_jit_tick_rate_per_1000,
+            crate::config::CONFIG.redpiler_jit_coverage_per_mille,
+            crate::config::CONFIG.redpiler_jit_min_tick_events_per_1000,
+            crate::config::CONFIG.redpiler_jit_compile_budget_ms,
+        );
         debug!("Starting redpiler");
         self.scoreboard
             .set_redpiler_state(&self.players, RedpilerState::Compiling);

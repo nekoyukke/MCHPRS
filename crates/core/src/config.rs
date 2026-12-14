@@ -121,6 +121,18 @@ gen_config! {
     redpiler_profiling_cold_count: i64 = 0,
     redpiler_profiling_top_n: i64 = 20,
     redpiler_profiling_window_ticks: i64 = 0,
+    redpiler_jit_enabled: bool = false,
+    redpiler_jit_window_ticks: i64 = 2000,
+    redpiler_jit_hot_rate_per_1000: i64 = 500,
+    redpiler_jit_max_nodes: i64 = 1024,
+    redpiler_jit_segment_size: i64 = 128,
+    redpiler_jit_max_segments: i64 = 4,
+    redpiler_jit_density_per_mille: i64 = 500,
+    redpiler_jit_min_segment_nodes: i64 = 16,
+    redpiler_jit_tick_rate_per_1000: i64 = 200,
+    redpiler_jit_coverage_per_mille: i64 = 300,
+    redpiler_jit_min_tick_events_per_1000: i64 = 64000,
+    redpiler_jit_compile_budget_ms: i64 = 2000,
     velocity: Option<VelocityConfig> = None,
     autosave_interval_seconds: i64 = 0
 }

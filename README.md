@@ -84,6 +84,34 @@ Redpiler の最適化は部品グラフの局所整理が中心で、形が少�
   遷移が複数あっても、mismatch（出力が前任からずれている要素）が
   互いに隣接しなければ畳めます（隣接する交互パターン等は棄却）。
   タップ先がコンパレータでも環を検出します。
+- **JIT（実験的、既定無効）**：tickループ全体JIT。計測窓で hot な
+  コンパレータ／トーチ／リピーター（ロック含む）の密なセグメントを
+  Cranelift でネイティブ化し、コンパイル済みコードが tick キューを
+  優先度・スケジュール順のまま駆動します（tick実行・下流通知・
+  入力カウント維持・更新判定・スケジューリングまでネイティブ、
+  セグメント外ノードはホストコールバック、境界通知は入口1回）。
+  非同期コンパイル＋予算＋構造ハッシュキャッシュ、失敗時は
+  インタプリタ。対象外は LUT、LoopMemory、ランプ／ワイヤ／
+  トラップドア／ノートブロック／IO／定数等です。セグメントは
+  内部辺密度・tick率・tickイベント占有率のゲートを通ったものだけ
+  コンパイルします（通知ばかりで tick しないマッチ網や、占有率の
+  低いセグメントは境界コールバック単価に負けるため）。
+  実測（release）では、密なコーンチェーンで本家相当とほぼ互角、
+  実CPU・合成CPUではゲートで不発火（計測窓の数%の上乗せのみ）で、
+  劇的な高速化は確認できていません。既定無効のままです。
+  サーバ設定 `redpiler_jit_enabled`（既定 false）、
+  `redpiler_jit_window_ticks`（2000）、
+  `redpiler_jit_hot_rate_per_1000`（500）、
+  `redpiler_jit_max_nodes`（1024）、
+  `redpiler_jit_segment_size`（128）、
+  `redpiler_jit_max_segments`（4）、
+  `redpiler_jit_density_per_mille`（500）、
+  `redpiler_jit_min_segment_nodes`（16）、
+  `redpiler_jit_tick_rate_per_1000`（200）、
+  `redpiler_jit_coverage_per_mille`（300）、
+  `redpiler_jit_min_tick_events_per_1000`（64000）、
+  `redpiler_jit_compile_budget_ms`（2000）で調整できます
+  （不正値は丸め、プレイヤーフラグなし）。
 
 ## 制限・残課題
 

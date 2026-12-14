@@ -1414,6 +1414,7 @@ mod cpu_tests {
         Plain,
         UpstreamOpt,
         Abstract,
+        AbstractJit,
     }
 
     pub struct BuiltCpu {
@@ -1449,7 +1450,7 @@ mod cpu_tests {
             let mut infos = AnalysisInfos::default();
             DedupLinks.run_pass(&mut graph, &options, &input, &mut infos);
             ConstantFold.run_pass(&mut graph, &options, &input, &mut infos);
-            if config == Config::Abstract {
+            if matches!(config, Config::Abstract | Config::AbstractJit) {
                 AnalogLut.run_pass(&mut graph, &options, &input, &mut infos);
                 ConeAbstract.run_pass(&mut graph, &options, &input, &mut infos);
                 LoopMemory.run_pass(&mut graph, &options, &input, &mut infos);
@@ -1465,6 +1466,10 @@ mod cpu_tests {
         let options = CompilerOptions {
             profiling: crate::ProfilingConfig {
                 enabled: profiling,
+                ..Default::default()
+            },
+            jit: crate::JitConfig {
+                enabled: config == Config::AbstractJit,
                 ..Default::default()
             },
             ..Default::default()
@@ -1571,7 +1576,12 @@ mod cpu_tests {
         let words = words(program);
         type Trace = (Vec<(u64, u8)>, Option<u64>);
         let mut reference: Option<Trace> = None;
-        for config in [Config::Plain, Config::UpstreamOpt, Config::Abstract] {
+        for config in [
+            Config::Plain,
+            Config::UpstreamOpt,
+            Config::Abstract,
+            Config::AbstractJit,
+        ] {
             let mut built = build(&words, config, false, true);
             let result = run(&mut built, 200_000);
             eprintln!(
@@ -1806,7 +1816,12 @@ mod cpu_tests {
 
     fn bench_program(name: &str, program: &[u16], fixed_ticks: Option<u64>) {
         let words = words(program);
-        for config in [Config::Plain, Config::UpstreamOpt, Config::Abstract] {
+        for config in [
+            Config::Plain,
+            Config::UpstreamOpt,
+            Config::Abstract,
+            Config::AbstractJit,
+        ] {
             // Warmup.
             {
                 let mut built = build(&words, config, false, false);
@@ -1874,9 +1889,11 @@ mod cpu_tests {
                 .collect::<Vec<_>>()
                 .join(" ");
             eprintln!(
-                "bench {name} {config:?} nodes={nodes} links={links} compile={compile_med:.2?} ticks={ticks_run} tick_total={tick_med:.2?} ns/tick={:.0} rtps={:.0}",
+                "bench {name} {config:?} nodes={nodes} links={links} compile={compile_med:.2?} ticks={ticks_run} tick_total={tick_med:.2?} ns/tick={:.0} rtps={:.0} jit_nodes={} jit_compile={:?}",
                 tick_med.as_nanos() as f64 / ticks_run as f64,
-                ticks_run as f64 / tick_med.as_secs_f64()
+                ticks_run as f64 / tick_med.as_secs_f64(),
+                built.backend.jit_segment_nodes(),
+                built.backend.jit_compile_time()
             );
             eprintln!(
                 "stats {name} {config:?} working_set={}B lut_state={}B sched={}B kinds[{node_kinds}] tick_nodes/tick={:.1} [{}] updates/tick={:.1} [{}] notif/tick={:.1} sched_push/tick={:.1} sched_pop/tick={:.1}",

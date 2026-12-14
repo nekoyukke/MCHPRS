@@ -311,6 +311,12 @@ pub fn compile(
 ) {
     backend.relaxed = options.relaxed;
     backend.profiling = options.profiling.sanitized();
+    backend.jit_config = options.jit.sanitized();
+    backend.jit_segments = None;
+    backend.jit_ctx = 0;
+    backend.jit_pending = None;
+    backend.jit_phase = 0;
+    backend.jit_ticks = 0;
     backend.reset_counters();
     // Create a mapping from compile to backend node indices
     let mut nodes_map = FxHashMap::with_capacity_and_hasher(graph.node_count(), Default::default());
@@ -318,6 +324,24 @@ pub fn compile(
         nodes_map.insert(node, nodes_map.len());
     }
     let nodes_len = nodes_map.len();
+    backend.jit_predecessors = if backend.jit_config.enabled {
+        let mut predecessors: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); nodes_len];
+        for node in graph.node_indices() {
+            for edge in graph.edges(node, Direction::Outgoing) {
+                let weight = edge.weight();
+                if weight.slot.is_none() {
+                    predecessors[nodes_map[&edge.target()]].push((
+                        nodes_map[&node],
+                        weight.ss,
+                        weight.ty == LinkType::Side,
+                    ));
+                }
+            }
+        }
+        predecessors
+    } else {
+        Vec::new()
+    };
 
     // Lower nodes
     let mut stats = FinalGraphStats::default();
@@ -520,7 +544,7 @@ pub fn compile(
     // Working-set estimate (node kinds, bytes per storage area):
     // the number that decides whether the compiled graph fits in
     // cache on a huge plot. See `DirectBackend::stats`.
-    if backend.profiling.enabled {
+    if backend.profiling.enabled || backend.jit_config.enabled {
         backend.activity = vec![super::NodeActivity::default(); backend.nodes.inner().len()];
         backend.scheduler.pushes_by_node = vec![0; backend.nodes.inner().len()];
     } else {

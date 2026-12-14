@@ -1367,6 +1367,96 @@ fn fuzz_comparator_rings_equivalence() {
     }
 }
 
+/// JIT equivalence: same circuit compiled twice without
+/// abstraction, one backend with the JIT cluster forced on
+/// (every eligible node), compared on every node's output and
+/// powered state after every input change and tick. Without the
+/// `jit` feature the forced compile returns 0 and this compares
+/// the interpreter against itself.
+fn check_jit_equivalence<F: Fn(&mut Rng) -> Circuit>(seed: u64, ticks: usize, build: F) {
+    fn compile(circuit: Circuit) -> (DirectBackend, Vec<NodeId>) {
+        let order: Vec<NodeIdx> = circuit.graph.node_indices().collect();
+        let sources: Vec<usize> = circuit
+            .sources
+            .iter()
+            .map(|idx| order.iter().position(|i| i == idx).unwrap())
+            .collect();
+        let mut backend = DirectBackend::default();
+        compile::compile(
+            &mut backend,
+            circuit.graph,
+            circuit.ticks,
+            &CompilerOptions {
+                jit: crate::JitConfig {
+                    enabled: true,
+                    max_nodes: 1024,
+                    // Small segments exercise segment-boundary
+                    // notifications between compiled segments.
+                    segment_size: 16,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Arc::new(TaskMonitor::default()),
+        );
+        let sources = sources.iter().map(|&i| backend.nodes.get(i)).collect();
+        (backend, sources)
+    }
+    let (mut plain, plain_sources) = compile(build(&mut Rng(seed)));
+    let (mut jitted, jit_sources) = compile(build(&mut Rng(seed)));
+    let jit_nodes = jitted.jit_force_compile_sync();
+    #[cfg(feature = "jit")]
+    assert!(jit_nodes > 0, "jit seed {seed:#x}: no segment compiled");
+    let _ = jit_nodes;
+    let mut rng = Rng(seed ^ 0x5eed_5eed_5eed_5eed);
+    let check = |plain: &DirectBackend, jitted: &DirectBackend, tick: usize| {
+        for (i, (p, j)) in plain
+            .nodes
+            .inner()
+            .iter()
+            .zip(jitted.nodes.inner().iter())
+            .enumerate()
+        {
+            assert_eq!(
+                (p.output_power, p.powered, p.pending_tick),
+                (j.output_power, j.powered, j.pending_tick),
+                "jit seed {seed:#x} tick {tick} node {i} diverged"
+            );
+        }
+    };
+    check(&plain, &jitted, 0);
+    for tick in 0..ticks {
+        for _ in 0..rng.below(4) {
+            if plain_sources.is_empty() {
+                break;
+            }
+            let which = rng.below(plain_sources.len() as u64) as usize;
+            let value = if rng.below(3) == 0 {
+                [0u8, 1, 14, 15][rng.below(4) as usize]
+            } else {
+                rng.ss()
+            };
+            plain.set_node(plain_sources[which], value > 0, value);
+            jitted.set_node(jit_sources[which], value > 0, value);
+            check(&plain, &jitted, tick);
+        }
+        plain.tick();
+        jitted.tick();
+        check(&plain, &jitted, tick);
+    }
+}
+
+#[test]
+fn fuzz_jit_equivalence() {
+    for seed in 0..300u64 {
+        check_jit_equivalence(0x177_0000 + seed, 40, gen_mixed);
+        check_jit_equivalence(0x178_0000 + seed, 40, gen_comparator_ring);
+        check_jit_equivalence(0x179_0000 + seed, 40, gen_ring);
+        check_jit_equivalence(0x17a_0000 + seed, 40, gen_not_ring);
+        check_jit_equivalence(0x17b_0000 + seed, 40, gen_facing_diode);
+    }
+}
+
 #[test]
 fn fuzz_mixed_circuits_equivalence() {
     for seed in 0..4_000u64 {
@@ -1486,6 +1576,8 @@ fn perf_measurements() {
         UpstreamOpt,
         Abstract,
         AbstractRelaxed,
+        AbstractJit,
+        UpstreamJit,
     }
     impl Config {
         fn name(self) -> &'static str {
@@ -1494,6 +1586,8 @@ fn perf_measurements() {
                 Config::UpstreamOpt => "upstream-opt",
                 Config::Abstract => "abstract",
                 Config::AbstractRelaxed => "abstract-relaxed",
+                Config::AbstractJit => "abstract-jit",
+                Config::UpstreamJit => "upstream-jit",
             }
         }
     }
@@ -1578,7 +1672,10 @@ fn perf_measurements() {
             let graph = &mut circuit.graph;
             DedupLinks.run_pass(graph, &options, &input, &mut infos);
             ConstantFold.run_pass(graph, &options, &input, &mut infos);
-            if matches!(config, Config::Abstract | Config::AbstractRelaxed) {
+            if matches!(
+                config,
+                Config::Abstract | Config::AbstractRelaxed | Config::AbstractJit
+            ) {
                 AnalogLut.run_pass(graph, &options, &input, &mut infos);
                 ConeAbstract.run_pass(graph, &options, &input, &mut infos);
                 LoopMemory.run_pass(graph, &options, &input, &mut infos);
@@ -1603,6 +1700,12 @@ fn perf_measurements() {
             circuit.ticks,
             &CompilerOptions {
                 relaxed: config == Config::AbstractRelaxed,
+                jit: crate::JitConfig {
+                    enabled: matches!(config, Config::AbstractJit | Config::UpstreamJit),
+                    window_ticks: 500,
+                    hot_rate_per_1000: 100,
+                    ..Default::default()
+                },
                 // Profiling on for the breakdown/hot-cold lines;
                 // its overhead is part of what this measures.
                 profiling: crate::ProfilingConfig {
@@ -1673,6 +1776,8 @@ fn perf_measurements() {
                 Config::UpstreamOpt,
                 Config::Abstract,
                 Config::AbstractRelaxed,
+                Config::AbstractJit,
+                Config::UpstreamJit,
             ] {
                 // Warmup (also absorbs first-touch allocation).
                 let mut warm = build(build_circuit(), config);
@@ -1780,12 +1885,14 @@ fn perf_measurements() {
                 }
                 let tick_med = median(tick_times);
                 eprintln!(
-                    "perf {name} {} {} nodes={nodes} links={links} compile={:.2?} ticks={ticks} tick_total={:.2?} ns/tick={:.0} lut_defs(l1 {}/{}, l2 {}/{}, typed {}/{}) def_bytes shared={} unshared={}",
+                    "perf {name} {} {} nodes={nodes} links={links} compile={:.2?} ticks={ticks} tick_total={:.2?} ns/tick={:.0} jit_nodes={} jit_compile={:?} lut_defs(l1 {}/{}, l2 {}/{}, typed {}/{}) def_bytes shared={} unshared={}",
                     activity.name(),
                     config.name(),
                     median(compile_times),
                     tick_med,
                     tick_med.as_nanos() as f64 / ticks as f64,
+                    check.backend.jit_segment_nodes(),
+                    check.backend.jit_compile_time(),
                     def_stats.lut1_instances,
                     def_stats.lut1_unique,
                     def_stats.lut2_instances,

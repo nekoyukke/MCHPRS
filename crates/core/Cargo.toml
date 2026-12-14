@@ -21,7 +21,7 @@ mchprs_world = { path = "../world", features = ["networking"] }
 mchprs_utils = { path = "../utils" }
 mchprs_network = { path = "../network" }
 mchprs_text = { path = "../text" }
-mchprs_redpiler = { path = "../redpiler" }
+mchprs_redpiler = { path = "../redpiler", features = ["jit"] }
 mchprs_redstone = { path = "../redstone" }
 mchprs_schematic = { path = "../schematic" }
 toml = { workspace = true }

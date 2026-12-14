@@ -192,6 +192,134 @@ impl ProfilingConfig {
     }
 }
 
+/// Tick-loop JIT settings: after a measurement window, dense
+/// hot segments of comparator/torch/repeater nodes are compiled
+/// to native code that drives the whole tick loop (queue scan,
+/// tick execution, downstream notification, input-count
+/// maintenance, update decisions and scheduling) for those
+/// nodes in one call per tick; everything else stays on the
+/// interpreter via host callbacks, which also runs until
+/// compilation finishes and on any failure. Calling a compiled
+/// update decision per notification was measured slower than
+/// the interpreter (call overhead exceeded the decision cost),
+/// so the compiled code drives execution instead.
+/// Server-configurable (see `redpiler_jit_*` in
+/// Config.toml); deliberately not player-settable via compile
+/// flags, so players cannot make the server generate code.
+/// Disabled by default.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub struct JitConfig {
+    pub enabled: bool,
+    /// Measurement window in ticks before hot-node selection.
+    pub window_ticks: u64,
+    /// Hot threshold: update events per 1000 ticks.
+    pub hot_rate_per_1000: u64,
+    /// Maximum total nodes across all compiled segments.
+    pub max_nodes: usize,
+    /// Nodes per segment (one native tick/update function pair
+    /// per node; segment size caps compile time per segment).
+    pub segment_size: usize,
+    /// Maximum number of segments compiled.
+    pub max_segments: usize,
+    /// Minimum internal-edge density of a segment, per mille:
+    /// internal directed edges over all edges incident to the
+    /// segment. Sparse-density segments lose to the interpreter
+    /// (boundary callbacks dominate), so they are not compiled.
+    pub density_per_mille: u64,
+    /// Minimum segment size; smaller clusters are not worth
+    /// compiling.
+    pub min_segment_nodes: usize,
+    /// Minimum average tick rate per segment node, per 1000
+    /// ticks. Segments whose nodes are mostly notified but
+    /// rarely tick (match networks) lose to boundary-call
+    /// overhead, so they are not compiled.
+    pub tick_rate_per_1000: u64,
+    /// Minimum share of all tick events the segment must
+    /// account for, per mille. Non-segment queue entries call
+    /// back into the interpreter from compiled code, so a
+    /// segment covering only a small share of tick events
+    /// loses to callback overhead.
+    pub coverage_per_mille: u64,
+    /// Minimum segment tick events per 1000 ticks. A segment
+    /// in an otherwise quiet circuit cannot amortize the
+    /// per-tick native call and context setup.
+    pub min_tick_events_per_1000: u64,
+    /// Compile-time budget in milliseconds; compilation is
+    /// asynchronous and a result arriving after the budget is
+    /// discarded.
+    pub compile_budget_ms: u64,
+}
+
+impl Default for JitConfig {
+    fn default() -> Self {
+        JitConfig {
+            enabled: false,
+            window_ticks: 2000,
+            hot_rate_per_1000: 500,
+            max_nodes: 1024,
+            segment_size: 128,
+            max_segments: 4,
+            density_per_mille: 500,
+            min_segment_nodes: 16,
+            tick_rate_per_1000: 200,
+            coverage_per_mille: 300,
+            min_tick_events_per_1000: 64_000,
+            compile_budget_ms: 2000,
+        }
+    }
+}
+
+impl JitConfig {
+    pub fn sanitized(self) -> JitConfig {
+        JitConfig {
+            enabled: self.enabled,
+            window_ticks: self.window_ticks.clamp(1, 10_000_000),
+            hot_rate_per_1000: self.hot_rate_per_1000.clamp(1, 1_000_000),
+            max_nodes: self.max_nodes.clamp(16, 4096),
+            segment_size: self.segment_size.clamp(16, 256),
+            max_segments: self.max_segments.clamp(1, 16),
+            density_per_mille: self.density_per_mille.min(1000),
+            min_segment_nodes: self.min_segment_nodes.clamp(1, 256),
+            tick_rate_per_1000: self.tick_rate_per_1000.min(100_000),
+            coverage_per_mille: self.coverage_per_mille.min(1000),
+            min_tick_events_per_1000: self.min_tick_events_per_1000.min(10_000_000),
+            compile_budget_ms: self.compile_budget_ms.clamp(1, 60_000),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config_values(
+        enabled: bool,
+        window_ticks: i64,
+        hot_rate_per_1000: i64,
+        max_nodes: i64,
+        segment_size: i64,
+        max_segments: i64,
+        density_per_mille: i64,
+        min_segment_nodes: i64,
+        tick_rate_per_1000: i64,
+        coverage_per_mille: i64,
+        min_tick_events_per_1000: i64,
+        compile_budget_ms: i64,
+    ) -> JitConfig {
+        JitConfig {
+            enabled,
+            window_ticks: window_ticks.max(0) as u64,
+            hot_rate_per_1000: hot_rate_per_1000.max(0) as u64,
+            max_nodes: max_nodes.max(0) as usize,
+            segment_size: segment_size.max(0) as usize,
+            max_segments: max_segments.max(0) as usize,
+            density_per_mille: density_per_mille.max(0) as u64,
+            min_segment_nodes: min_segment_nodes.max(0) as usize,
+            tick_rate_per_1000: tick_rate_per_1000.max(0) as u64,
+            coverage_per_mille: coverage_per_mille.max(0) as u64,
+            min_tick_events_per_1000: min_tick_events_per_1000.max(0) as u64,
+            compile_budget_ms: compile_budget_ms.max(0) as u64,
+        }
+        .sanitized()
+    }
+}
+
 #[derive(Default, PartialEq, Eq, Debug, Clone)]
 pub struct CompilerOptions {
     /// Enable optimization passes which may significantly increase compile times.
@@ -243,6 +371,9 @@ pub struct CompilerOptions {
     /// Hot/cold profiling settings. Set by the caller from server
     /// config; not settable from compile flags.
     pub profiling: ProfilingConfig,
+    /// Hybrid JIT settings. Set by the caller from server config;
+    /// not settable from compile flags.
+    pub jit: JitConfig,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
@@ -524,6 +655,7 @@ mod tests {
             signal_types: signal_type::SignalTypeRegistry::default(),
             port_markers: Vec::new(),
             profiling: ProfilingConfig::default(),
+            jit: JitConfig::default(),
         };
         let options = CompilerOptions::parse(input);
 
