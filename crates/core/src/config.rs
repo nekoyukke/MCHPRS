@@ -114,6 +114,13 @@ gen_config! {
     redpiler_lut_max_inputs: i64 = 6,
     redpiler_auto_cone_min_nodes: i64 = 4,
     redpiler_auto_cone_max_nodes: i64 = 1024,
+    redpiler_profiling_enabled: bool = false,
+    redpiler_profiling_hot_rate_per_1000: i64 = 500,
+    redpiler_profiling_cold_rate_per_1000: i64 = 10,
+    redpiler_profiling_hot_count: i64 = 0,
+    redpiler_profiling_cold_count: i64 = 0,
+    redpiler_profiling_top_n: i64 = 20,
+    redpiler_profiling_window_ticks: i64 = 0,
     velocity: Option<VelocityConfig> = None,
     autosave_interval_seconds: i64 = 0
 }

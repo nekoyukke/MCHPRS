@@ -5,6 +5,8 @@ impl DirectBackend {
     // Benchmarks show that `tick_node` getting inlined into `tick` causes worse perf.
     #[inline(never)]
     pub fn tick_node(&mut self, node_id: NodeId, priority: mchprs_world::TickPriority) {
+        self.counters.tick_nodes[node_kind_index(&self.nodes[node_id].ty)] += 1;
+        self.bump_tick(node_id);
         let node = &mut self.nodes[node_id];
         node.pending_tick = false;
 
@@ -136,6 +138,7 @@ impl DirectBackend {
                             self.tick_gen,
                             write_mode,
                             input_power,
+                            false,
                         );
                         for reader_pos in 0..self
                             .lut_states
@@ -153,7 +156,7 @@ impl DirectBackend {
                                 &self.lut_states.loop_groups[group_index],
                                 write_offset,
                                 self.tick_gen,
-                                15,
+                                63,
                             ) else {
                                 continue;
                             };
@@ -185,7 +188,7 @@ impl DirectBackend {
                 let loop_state = &self.lut_states.loops[loop_id as usize];
                 let group = &self.lut_states.loop_groups[loop_state.group];
                 let new_strength = group.output_at(loop_state.offset, self.tick_gen);
-                if let Some((delay, priority)) = loop_state.next_wakeup(group, self.tick_gen, 15)
+                if let Some((delay, priority)) = loop_state.next_wakeup(group, self.tick_gen, 63)
                     && self.lut_states.loops[loop_id as usize]
                         .claim_wakeup(self.tick_gen.wrapping_add(delay as u64))
                 {

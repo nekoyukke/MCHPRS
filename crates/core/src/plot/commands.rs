@@ -219,6 +219,14 @@ impl Plot {
                 };
                 self.redpiler.inspect(pos);
             }
+            "hot" | "profile" => {
+                // Bounded by server config (top_n), not by player
+                // input: thresholds and row count come from
+                // Config.toml, never from compile flags.
+                for line in self.redpiler.hot_cold_report().lines() {
+                    self.players[player].send_system_message(line);
+                }
+            }
             "reset" | "r" => {
                 self.reset_redpiler();
                 self.publish_world();

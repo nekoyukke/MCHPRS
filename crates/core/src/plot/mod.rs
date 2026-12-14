@@ -726,6 +726,15 @@ impl Plot {
             crate::config::CONFIG.redpiler_auto_cone_min_nodes,
             crate::config::CONFIG.redpiler_auto_cone_max_nodes,
         );
+        options.profiling = mchprs_redpiler::ProfilingConfig::from_config_values(
+            crate::config::CONFIG.redpiler_profiling_enabled,
+            crate::config::CONFIG.redpiler_profiling_hot_rate_per_1000,
+            crate::config::CONFIG.redpiler_profiling_cold_rate_per_1000,
+            crate::config::CONFIG.redpiler_profiling_hot_count,
+            crate::config::CONFIG.redpiler_profiling_cold_count,
+            crate::config::CONFIG.redpiler_profiling_top_n,
+            crate::config::CONFIG.redpiler_profiling_window_ticks,
+        );
         debug!("Starting redpiler");
         self.scoreboard
             .set_redpiler_state(&self.players, RedpilerState::Compiling);

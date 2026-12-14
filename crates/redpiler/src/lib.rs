@@ -106,6 +106,92 @@ impl LutLimits {
     }
 }
 
+/// Hot/cold activity profiling: per-node counters (ticks,
+/// updates received, output changes, scheduler pushes) collected
+/// while the compiled circuit runs, reported by `/rp hot` and
+/// annotated onto the exported flow graph. Server-configurable
+/// (see `redpiler_profiling_*` in Config.toml); deliberately not
+/// player-settable via compile flags. Disabled by default: the
+/// activity array is separate cold storage, but incrementing it
+/// touches a cache line per event, which is exactly what a huge
+/// circuit cannot afford while merely running.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub struct ProfilingConfig {
+    pub enabled: bool,
+    /// Hot threshold: activity events per 1000 ticks at or above
+    /// this rate count as hot (default 500 = 0.5 events/tick).
+    pub hot_rate_per_1000: u64,
+    /// Cold threshold: at or below this rate counts as cold
+    /// (default 10 = 0.01 events/tick).
+    pub cold_rate_per_1000: u64,
+    /// Absolute hot threshold in total events; 0 disables it.
+    /// A node is hot if either threshold is met.
+    pub hot_count: u64,
+    /// Absolute cold threshold in total events; 0 disables it.
+    /// A node is cold only if every enabled cold test passes.
+    pub cold_count: u64,
+    /// Rows in the hot-node / hot-region rankings (default 20).
+    pub top_n: usize,
+    /// Aggregation window in ticks; 0 = since compile. With a
+    /// window, counters reset every `window_ticks` so the report
+    /// describes recent activity.
+    pub window_ticks: u64,
+}
+
+impl Default for ProfilingConfig {
+    fn default() -> Self {
+        ProfilingConfig {
+            enabled: false,
+            hot_rate_per_1000: 500,
+            cold_rate_per_1000: 10,
+            hot_count: 0,
+            cold_count: 0,
+            top_n: 20,
+            window_ticks: 0,
+        }
+    }
+}
+
+impl ProfilingConfig {
+    /// Clamp to safe ranges so a bad config cannot make the
+    /// report unbounded or the thresholds incoherent (cold above
+    /// hot would classify everything as both).
+    pub fn sanitized(self) -> ProfilingConfig {
+        let hot_rate_per_1000 = self.hot_rate_per_1000.clamp(1, 1_000_000);
+        ProfilingConfig {
+            enabled: self.enabled,
+            hot_rate_per_1000,
+            cold_rate_per_1000: self.cold_rate_per_1000.min(hot_rate_per_1000),
+            hot_count: self.hot_count,
+            cold_count: self.cold_count,
+            top_n: self.top_n.clamp(1, 200),
+            window_ticks: self.window_ticks.min(10_000_000),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config_values(
+        enabled: bool,
+        hot_rate_per_1000: i64,
+        cold_rate_per_1000: i64,
+        hot_count: i64,
+        cold_count: i64,
+        top_n: i64,
+        window_ticks: i64,
+    ) -> ProfilingConfig {
+        ProfilingConfig {
+            enabled,
+            hot_rate_per_1000: hot_rate_per_1000.max(0) as u64,
+            cold_rate_per_1000: cold_rate_per_1000.max(0) as u64,
+            hot_count: hot_count.max(0) as u64,
+            cold_count: cold_count.max(0) as u64,
+            top_n: top_n.max(0) as usize,
+            window_ticks: window_ticks.max(0) as u64,
+        }
+        .sanitized()
+    }
+}
+
 #[derive(Default, PartialEq, Eq, Debug, Clone)]
 pub struct CompilerOptions {
     /// Enable optimization passes which may significantly increase compile times.
@@ -154,6 +240,9 @@ pub struct CompilerOptions {
     /// n-input LUT / automatic cone limits. Set by the caller from
     /// server config; not settable from compile flags.
     pub lut_limits: LutLimits,
+    /// Hot/cold profiling settings. Set by the caller from server
+    /// config; not settable from compile flags.
+    pub profiling: ProfilingConfig,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
@@ -392,6 +481,17 @@ impl Compiler {
     pub fn has_pending_ticks(&mut self) -> bool {
         self.backend().has_pending_ticks()
     }
+
+    /// Hot/cold activity report (see `ProfilingConfig`); a short
+    /// explanation when profiling is disabled or not running.
+    pub fn hot_cold_report(&mut self) -> String {
+        if !self.is_active {
+            return "redpiler is not running".to_string();
+        }
+        match self.backend() {
+            BackendDispatcher::DirectBackend(backend) => backend.hot_cold_report(),
+        }
+    }
 }
 
 pub struct CompilerInput<'w, W: World> {
@@ -423,6 +523,7 @@ mod tests {
             passes: None,
             signal_types: signal_type::SignalTypeRegistry::default(),
             port_markers: Vec::new(),
+            profiling: ProfilingConfig::default(),
         };
         let options = CompilerOptions::parse(input);
 

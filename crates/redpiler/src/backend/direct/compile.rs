@@ -2,15 +2,13 @@ use crate::backend::direct::node::ForwardLinks;
 use crate::compile_graph::{CompileGraph, Direction, LinkType, NodeIdx};
 use crate::{CompilerOptions, TaskMonitor};
 use itertools::Itertools;
-use mchprs_blocks::blocks::Block;
 use mchprs_world::TickEntry;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use tracing::trace;
 
 use super::node::{
-    ForwardLink, LoopState, Lut2State, LutState, LutStates, Node, NodeId, NodeInput, NodeType,
-    Nodes, NonMaxU8,
+    ForwardLink, LoopState, LutStates, Node, NodeId, NodeInput, NodeType, Nodes, NonMaxU8,
 };
 use super::{DirectBackend, NoteBlockInfo};
 
@@ -187,9 +185,9 @@ fn compile_node(
         } => {
             // Each LUT node gets its own virtual repeater state, seeded
             // from the current input so powered thresholds match the
-            // layer it replaced.
-            let lut_id = lut_states.lut1.len();
-            lut_states.lut1.push(LutState::new(
+            // layer it replaced; the immutable definition (table +
+            // stages) is interned, so identical parts share it.
+            let lut_id = lut_states.push_lut1(
                 *table,
                 stages,
                 *delay,
@@ -197,10 +195,8 @@ fn compile_node(
                 relaxed,
                 default_input_power,
                 node.state.output_strength.min(15),
-            ));
-            NodeType::AnalogLut1 {
-                lut_id: lut_id as u32,
-            }
+            );
+            NodeType::AnalogLut1 { lut_id }
         }
         CNodeType::AnalogLut2 {
             table,
@@ -208,8 +204,7 @@ fn compile_node(
             delay,
             sampled,
         } => {
-            let lut_id = lut_states.lut2.len();
-            lut_states.lut2.push(Lut2State::new(
+            let lut_id = lut_states.push_lut2(
                 table,
                 stages,
                 *delay,
@@ -218,27 +213,22 @@ fn compile_node(
                 default_input_power,
                 side_input_power,
                 node.state.output_strength.min(15),
-            ));
-            NodeType::AnalogLut2 {
-                lut_id: lut_id as u32,
-            }
+            );
+            NodeType::AnalogLut2 { lut_id }
         }
         CNodeType::TypedLut {
             table,
             inputs,
             delay,
         } => {
-            let lut_id = lut_states.typed_lut.len();
-            lut_states.typed_lut.push(super::node::TypedLutState::new(
+            let lut_id = lut_states.push_typed_lut(
                 table.clone(),
                 inputs.clone(),
                 *delay,
                 &typed_strengths,
                 node.state.output_strength.min(15),
-            ));
-            NodeType::TypedLut {
-                lut_id: lut_id as u32,
-            }
+            );
+            NodeType::TypedLut { lut_id }
         }
         CNodeType::LoopMemory {
             slots,
@@ -320,6 +310,8 @@ pub fn compile(
     _monitor: Arc<TaskMonitor>,
 ) {
     backend.relaxed = options.relaxed;
+    backend.profiling = options.profiling.sanitized();
+    backend.reset_counters();
     // Create a mapping from compile to backend node indices
     let mut nodes_map = FxHashMap::with_capacity_and_hasher(graph.node_count(), Default::default());
     for node in graph.node_indices() {
@@ -347,17 +339,12 @@ pub fn compile(
         .collect();
     stats.nodes_bytes = nodes_len * std::mem::size_of::<Node>();
     trace!("{:#?}", stats);
+    // Interned LUT definitions: instances vs distinct definitions
+    // and the payload bytes sharing saves.
+    trace!("lut defs: {:?}", backend.lut_states.def_stats());
 
-    backend.blocks = graph
-        .all_node_weights()
-        .map(|node| {
-            node.block
-                .iter()
-                .copied()
-                .map(|(pos, id)| (pos, Block::from_id(id)))
-                .collect()
-        })
-        .collect();
+    backend.blocks =
+        super::NodeBlocks::build(graph.all_node_weights().map(|node| node.block.as_slice()));
     backend.nodes = Nodes::new(nodes);
     backend.lut_states.loop_readers = vec![Vec::new(); backend.lut_states.loop_groups.len()];
     for (loop_id, state) in backend.lut_states.loops.iter().enumerate() {
@@ -433,31 +420,6 @@ pub fn compile(
         }
     }
 
-    // Loop memory read ports wake at their next run boundary. A
-    // declared output that disagrees with the tape (hand-written
-    // RIL) wakes next tick to repair itself even if the pattern is
-    // constant.
-    for loop_id in 0..backend.lut_states.loops.len() {
-        let loop_state = &backend.lut_states.loops[loop_id];
-        let group = &backend.lut_states.loop_groups[loop_state.group];
-        let node_id = backend.nodes.get(loop_state.node_index);
-        let declared = backend.nodes[node_id].output_power;
-        let actual = group.output_at(loop_state.offset, 0);
-        let wakeup = if !loop_state.is_write() && declared != actual {
-            Some((1, loop_state.wake_priority(actual, declared)))
-        } else {
-            loop_state.next_wakeup(group, 0, 15)
-        };
-        if let Some((delay, priority)) = wakeup
-            && backend.lut_states.loops[loop_id].claim_wakeup(delay as u64)
-        {
-            let node_id = backend
-                .nodes
-                .get(backend.lut_states.loops[loop_id].node_index);
-            backend.scheduler.schedule_tick(node_id, delay, priority);
-            backend.nodes[node_id].pending_tick = true;
-        }
-    }
     // A write input already held at compile time takes effect next
     // tick and keeps writing while held. Analog ports write every
     // tick, including a held 0.
@@ -486,12 +448,14 @@ pub fn compile(
         .collect();
     for (loop_id, group_index, write_offset, write_mode, input) in held_writes {
         backend.lut_states.loops[loop_id].note_write_input(0, input);
+        backend.lut_states.loops[loop_id].set_current_input(input);
         backend.lut_states.loop_groups[group_index].write(
             loop_id,
             write_offset,
             0,
             write_mode,
             input,
+            false,
         );
         let node_index = backend.lut_states.loops[loop_id].node_index;
         let node_id = backend.nodes.get(node_index);
@@ -501,9 +465,34 @@ pub fn compile(
         backend.nodes[node_id].pending_tick = true;
     }
 
+    // Loop memory read ports wake at their next run boundary. A
+    // declared output that disagrees with the tape (hand-written
+    // RIL) wakes next tick to repair itself even if the pattern is
+    // constant.
+    for loop_id in 0..backend.lut_states.loops.len() {
+        let loop_state = &backend.lut_states.loops[loop_id];
+        let group = &backend.lut_states.loop_groups[loop_state.group];
+        let node_id = backend.nodes.get(loop_state.node_index);
+        let declared = backend.nodes[node_id].output_power;
+        let actual = group.output_at(loop_state.offset, 0);
+        let wakeup = if !loop_state.is_write() && declared != actual {
+            Some((1, loop_state.wake_priority(actual, declared)))
+        } else {
+            loop_state.next_wakeup(group, 0, 63)
+        };
+        if let Some((delay, priority)) = wakeup
+            && backend.lut_states.loops[loop_id].claim_wakeup(delay as u64)
+        {
+            let node_id = backend
+                .nodes
+                .get(backend.lut_states.loops[loop_id].node_index);
+            backend.scheduler.schedule_tick(node_id, delay, priority);
+            backend.nodes[node_id].pending_tick = true;
+        }
+    }
     // Create a mapping from block pos to backend NodeId
     for i in 0..backend.blocks.len() {
-        for (pos, _) in backend.blocks[i].iter().copied() {
+        for (pos, _) in backend.blocks.get(i).iter().copied() {
             backend.pos_map.insert(pos, backend.nodes.get(i));
         }
     }
@@ -527,6 +516,19 @@ pub fn compile(
             backend.nodes[*node].pending_tick = true;
         }
     }
+
+    // Working-set estimate (node kinds, bytes per storage area):
+    // the number that decides whether the compiled graph fits in
+    // cache on a huge plot. See `DirectBackend::stats`.
+    if backend.profiling.enabled {
+        backend.activity = vec![super::NodeActivity::default(); backend.nodes.inner().len()];
+        backend.scheduler.pushes_by_node = vec![0; backend.nodes.inner().len()];
+    } else {
+        backend.activity.clear();
+        backend.scheduler.pushes_by_node.clear();
+    }
+    backend.profile_ticks = 0;
+    trace!("backend stats: {:?}", backend.stats());
 
     // Dot file output. Only reachable through the API/rilc now (the
     // player-facing flag was removed); a write failure must not

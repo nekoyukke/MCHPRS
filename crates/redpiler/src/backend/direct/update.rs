@@ -179,7 +179,7 @@ pub(super) fn update_node(
                         &loop_groups[group_index],
                         write_offset,
                         tick_gen,
-                        15,
+                        63,
                     ) else {
                         continue;
                     };
@@ -215,6 +215,116 @@ pub(super) fn update_node(
                 }
             }
             let active = input_power > 0 || analog;
+            // Predecessor-first base correction (see
+            // `LoopGroupState::write_inner`): if this write change
+            // is what schedules the ring element (it was not
+            // already pending, i.e. not a mismatch under the old
+            // input) and the predecessor is a mismatch pending for
+            // the effective tick, the predecessor was scheduled
+            // earlier and ticks first, so the element samples its
+            // new output. Pending/mismatch status is derived from
+            // the tape and every write port's current input.
+            let old_input = lut_loop_states[loop_id as usize].current_input();
+            let latched_pending = lut_loop_states[loop_id as usize].element_pending_at(tick_gen);
+            let (predecessor_first, derived_pending, schedules_element) = {
+                let group = &loop_groups[group_index];
+                let period = group.period();
+                let expected_at = |pos: usize, this_input: u8, held: bool| -> u8 {
+                    let pred = (pos + period - 1) % period;
+                    let base = group.transform_value(group.output_at(pred, tick_gen));
+                    let mut best: Option<(u8, crate::compile_graph::LoopWriteMode, u8)> = None;
+                    for (id, state) in lut_loop_states.iter().enumerate() {
+                        if state.group != group_index || state.write_offset != Some(pos) {
+                            continue;
+                        }
+                        let input = if id == loop_id as usize {
+                            this_input
+                        } else if held {
+                            state.held_input_at(tick_gen)
+                        } else {
+                            state.current_input()
+                        };
+                        if input == 0
+                            && state.write_mode != crate::compile_graph::LoopWriteMode::Analog
+                        {
+                            continue;
+                        }
+                        let priority = state.write_mode.priority();
+                        match best {
+                            Some((best_priority, _, best_input))
+                                if best_priority > priority
+                                    || (best_priority == priority && best_input >= input) => {}
+                            _ => best = Some((priority, state.write_mode, input)),
+                        }
+                    }
+                    match best {
+                        None => base,
+                        Some((_, crate::compile_graph::LoopWriteMode::Or, input)) => {
+                            base.max(input)
+                        }
+                        Some((_, crate::compile_graph::LoopWriteMode::Set, _)) => 15,
+                        Some((_, crate::compile_graph::LoopWriteMode::Clear, _)) => 0,
+                        Some((_, crate::compile_graph::LoopWriteMode::Analog, input)) => input,
+                        Some((_, crate::compile_graph::LoopWriteMode::Subtract, input)) => {
+                            base.saturating_sub(input)
+                        }
+                    }
+                };
+                let derived_pending = group.output_at(write_offset, tick_gen)
+                    != expected_at(write_offset, old_input, true);
+                let element_pending = latched_pending.unwrap_or(derived_pending);
+                // The write change must actually schedule the
+                // element: if the new expected output equals the
+                // current output, the element does not tick at the
+                // effective generation and the write must not take
+                // effect yet (a held input is recorded again next
+                // tick).
+                let schedules_element = period > 1
+                    && input_power != old_input
+                    && !element_pending
+                    && group.output_at(write_offset, tick_gen)
+                        != expected_at(write_offset, input_power, false);
+                // Comparator rings only: repeater/torch rings tick
+                // at Higher/High priority, where the synchronous
+                // base already matches.
+                let predecessor_first =
+                    schedules_element && lut_loop_states[loop_id as usize].comparator && {
+                        let pred = (write_offset + period - 1) % period;
+                        // Pending as of the interval start (held
+                        // inputs; an input fall in the interval does
+                        // not unschedule the predecessor), or
+                        // scheduled by an earlier write change in
+                        // this interval.
+                        group.output_at(pred, tick_gen) != expected_at(pred, old_input, true)
+                            || lut_loop_states.iter().any(|state| {
+                                state.group == group_index
+                                    && state.write_offset == Some(pred)
+                                    && state.scheduled_at(tick_gen + 1)
+                            })
+                    };
+                (predecessor_first, derived_pending, schedules_element)
+            };
+            if latched_pending.is_none() && input_power != old_input {
+                lut_loop_states[loop_id as usize].set_element_pending(tick_gen, derived_pending);
+            }
+            if schedules_element {
+                // The element now ticks at the effective
+                // generation; later changes in this interval must
+                // not re-decide predecessor order (a predecessor
+                // becoming pending later was scheduled after the
+                // element).
+                lut_loop_states[loop_id as usize].set_element_pending(tick_gen, true);
+                lut_loop_states[loop_id as usize].set_scheduled(tick_gen + 1);
+            }
+            if input_power != old_input {
+                lut_loop_states[loop_id as usize].note_input_at_gen_start(tick_gen, old_input);
+            }
+            let predecessor_first = predecessor_first
+                || lut_loop_states[loop_id as usize].predecessor_first_gen() == Some(tick_gen);
+            if predecessor_first {
+                lut_loop_states[loop_id as usize].set_predecessor_first_gen(tick_gen);
+            }
+            lut_loop_states[loop_id as usize].set_current_input(input_power);
             if active && lut_loop_states[loop_id as usize].note_write_input(tick_gen, input_power) {
                 loop_groups[group_index].write(
                     loop_id as usize,
@@ -222,12 +332,34 @@ pub(super) fn update_node(
                     tick_gen,
                     write_mode,
                     input_power,
+                    predecessor_first,
                 );
                 wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
                 // Wake the write port next tick: if the input is
                 // still held, it must write the next cell too.
                 let node = &mut nodes[node_id];
                 schedule_tick(scheduler, node_id, node, 1, TickPriority::Higher);
+            } else if predecessor_first
+                && input_power == 0
+                && !analog
+                && lut_loop_states[loop_id as usize].note_write_input(tick_gen, input_power)
+            {
+                // The input fell, scheduling the element behind a
+                // pending predecessor: at the effective tick it
+                // samples the predecessor's new output with no
+                // write contribution, which the synchronous tape
+                // base does not reproduce. Record a zero write
+                // carrying only the predecessor-first base
+                // correction.
+                loop_groups[group_index].write(
+                    loop_id as usize,
+                    write_offset,
+                    tick_gen,
+                    write_mode,
+                    input_power,
+                    predecessor_first,
+                );
+                wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
             }
         }
         _ => {} // unreachable!("Node {:?} should not be updated!", node.ty),

@@ -31,9 +31,23 @@
 //! has the same function `h` (same mode, side strength, far input,
 //! and predecessor link decay), a slot value passing one element
 //! becomes `h(value)`; with only 16 strengths the backend tabulates
-//! powers of `h` and evaluates lazily. Side inputs must be constants
-//! (folded into `h`); comparator rings with external write inputs are
-//! not folded.
+//! powers of `h` and evaluates lazily. Constant side inputs are
+//! folded into `h`; external inputs become write ports (analog Or
+//! on the default input, Subtract on a subtract comparator's side
+//! input). A ring may carry many transitions (mismatches between an
+//! element's output and `h(predecessor)`), not just one wavefront:
+//! comparators tick sequentially at Normal priority, so a ticking
+//! element samples its predecessor's current output, and the
+//! synchronous-rotation model is exact for any queue order as long
+//! as no two mismatches are adjacent — the predecessor of a ticking
+//! element is then not ticking itself, so it still holds its
+//! previous-tick output. Non-adjacency is preserved by synchronous
+//! rotation for any `h` (adjacent mismatches after a step would
+//! imply adjacent mismatches before it), so the invariant holds for
+//! every later tick. Adjacent mismatches (a run of length 1) are
+//! queue-order dependent — the successor may sample the
+//! predecessor's new output and the run collapses — and do not
+//! fold.
 //!
 //! Folding is conservative: elements must not face a diode or be
 //! inputs/outputs, pending-tick state must be consistent with the
@@ -465,20 +479,115 @@ fn is_ring_comparator(graph: &CompileGraph, idx: NodeIdx) -> bool {
         && !node.is_output
 }
 
-fn comparator_successor(graph: &CompileGraph, idx: NodeIdx) -> Option<NodeIdx> {
+/// Candidate ring successors of a comparator: default-link targets
+/// that are themselves ring comparators. A tap on the ring usually
+/// feeds another comparator (a buffer, a capture gate), so the
+/// successor is not unique the way it is for repeater rings; the
+/// ring is one directed cycle among several candidate edges, and
+/// only a cycle that passes full validation folds. Candidates are
+/// ordered most-ring-like first (same mode and far input as the
+/// source, since a ring's transform is uniform) so the depth-first
+/// cycle search reaches the ring before wandering into tap logic.
+fn comparator_successors(graph: &CompileGraph, idx: NodeIdx) -> Vec<NodeIdx> {
     if !is_ring_comparator(graph, idx) {
-        return None;
+        return Vec::new();
     }
-    let mut successor = None;
+    let NodeType::Comparator {
+        mode: source_mode,
+        far_input: source_far,
+        ..
+    } = graph[idx].ty
+    else {
+        return Vec::new();
+    };
+    let mut successors: Vec<(u8, NodeIdx)> = Vec::new();
     for edge in graph.edges(idx, Direction::Outgoing) {
-        if is_ring_comparator(graph, edge.target()) {
-            if successor.is_some() {
-                return None;
-            }
-            successor = Some(edge.target());
+        let target = edge.target();
+        if edge.weight().ty != LinkType::Default || !is_ring_comparator(graph, target) {
+            continue;
+        }
+        let NodeType::Comparator {
+            mode, far_input, ..
+        } = graph[target].ty
+        else {
+            continue;
+        };
+        let rank = u8::from(mode != source_mode) + u8::from(far_input != source_far);
+        if !successors.iter().any(|(_, existing)| *existing == target) {
+            successors.push((rank, target));
         }
     }
-    successor
+    successors.sort_by_key(|(rank, _)| *rank);
+    successors.into_iter().map(|(_, target)| target).collect()
+}
+
+/// Find one directed cycle of candidate comparator ring edges that
+/// is not in `excluded`, by depth-first search. This is a search,
+/// not a proof: a cycle is only a candidate, and
+/// `try_fold_comparator_ring_inner` validates it fully before
+/// folding. The search is work-bounded; on a graph where tap logic
+/// creates a combinatorial number of candidate paths it gives up
+/// (conservatively folding nothing) rather than hanging the
+/// compile.
+fn find_comparator_cycle(graph: &CompileGraph, excluded: &[Vec<NodeIdx>]) -> Option<Vec<NodeIdx>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Color {
+        Gray,
+        Black,
+    }
+    let mut colors: FxHashMap<NodeIdx, Color> = FxHashMap::default();
+    let mut budget = graph.node_count().saturating_mul(64).max(4096);
+    for start in graph.node_indices().collect::<Vec<_>>() {
+        if colors.contains_key(&start) || !is_ring_comparator(graph, start) {
+            continue;
+        }
+        // Iterative DFS: stack of (node, successor list, next index).
+        let mut path: Vec<NodeIdx> = vec![start];
+        let mut positions: FxHashMap<NodeIdx, usize> = FxHashMap::default();
+        positions.insert(start, 0);
+        colors.insert(start, Color::Gray);
+        let mut stack: Vec<(NodeIdx, Vec<NodeIdx>, usize)> =
+            vec![(start, comparator_successors(graph, start), 0)];
+        while let Some((node, successors, next)) = stack.last_mut() {
+            if budget == 0 {
+                return None;
+            }
+            budget -= 1;
+            if *next >= successors.len() {
+                colors.insert(*node, Color::Black);
+                positions.remove(node);
+                path.pop();
+                stack.pop();
+                continue;
+            }
+            let target = successors[*next];
+            *next += 1;
+            match colors.get(&target) {
+                Some(Color::Gray) => {
+                    let Some(&pos) = positions.get(&target) else {
+                        continue;
+                    };
+                    let ring = path[pos..].to_vec();
+                    if ring.len() >= 3
+                        && !excluded.iter().any(|bad| {
+                            bad.len() == ring.len() && bad.iter().all(|idx| ring.contains(idx))
+                        })
+                    {
+                        return Some(ring);
+                    }
+                }
+                Some(Color::Black) => {}
+                None => {
+                    colors.insert(target, Color::Gray);
+                    positions.insert(target, path.len());
+                    path.push(target);
+                    let successors = comparator_successors(graph, target);
+                    stack.push((target, successors, 0));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// One ring comparator's transform plus its external write ports.
@@ -610,7 +719,7 @@ fn comparator_element(
 /// Find and fold one comparator ring with a uniform transform.
 fn try_fold_comparator_ring(graph: &mut CompileGraph, excluded: &mut Vec<Vec<NodeIdx>>) -> bool {
     loop {
-        let Some(ring) = find_cycle(graph, comparator_successor, excluded) else {
+        let Some(ring) = find_comparator_cycle(graph, excluded) else {
             return false;
         };
         if try_fold_comparator_ring_inner(graph, &ring) {
@@ -633,7 +742,7 @@ fn try_fold_comparator_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) ->
     let in_ring: FxHashSet<NodeIdx> = ring.iter().copied().collect();
     let mut transform: Option<[u8; 16]> = None;
     let mut writes: Vec<Write> = Vec::new();
-    let mut mismatches = 0usize;
+    let mut mismatches = vec![false; period];
     for (offset, &idx) in ring.iter().enumerate() {
         let predecessor = ring[(offset + period - 1) % period];
         let Some(element) = comparator_element(graph, idx, predecessor, offset, &in_ring) else {
@@ -646,28 +755,41 @@ fn try_fold_comparator_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) ->
             Some(existing) if existing != h => return false,
             _ => {}
         }
-        // Rotation consistency: output must already be h(predecessor),
-        // or a pending tick must be on its way to making it so. A
-        // spurious pending tick is rejected conservatively.
-        // Comparators tick sequentially at Normal priority, sampling
-        // predecessors that may already have ticked this tick, so the
-        // synchronous-rotation model is only exact when at most one
-        // element is out of rotation (a single wavefront). Two or
-        // more mismatches make the result queue-order dependent.
+        // Rotation consistency: output must already be h(predecessor)
+        // (plus any external write input), or a pending tick must be
+        // on its way to making it so. A spurious pending tick is
+        // rejected conservatively: the pending set must be exactly
+        // the mismatch set, because a ticking predecessor is what
+        // breaks the synchronous model (see below).
         if graph[predecessor].state.output_strength > 15 || graph[idx].state.output_strength > 15 {
             return false;
         }
         let expected = element.expected;
         let node = &graph[idx];
         if node.state.output_strength != expected {
-            mismatches += 1;
-            if mismatches > 1 || !node.state.pending_tick {
+            mismatches[offset] = true;
+            if !node.state.pending_tick {
                 return false;
             }
         }
         if node.state.pending_tick && node.state.output_strength == expected {
             return false;
         }
+    }
+    // Comparators tick sequentially at Normal priority, sampling
+    // the predecessor's current output. If a mismatch element's
+    // predecessor is itself a mismatch, the predecessor may tick
+    // first and the element samples the new output instead of the
+    // previous tick's, making the result queue-order dependent
+    // (a length-1 run collapses or propagates depending on order).
+    // With no two mismatches adjacent, every ticking element's
+    // predecessor holds its previous-tick output all tick, so any
+    // queue order reproduces synchronous rotation; and synchronous
+    // rotation preserves non-adjacency for any transform `h`
+    // (adjacent mismatches after a step imply adjacent mismatches
+    // before it), so this one check covers every later tick.
+    if (0..period).any(|offset| mismatches[offset] && mismatches[(offset + period - 1) % period]) {
+        return false;
     }
     let slots: Box<[u8]> = ring
         .iter()
@@ -932,6 +1054,82 @@ mod tests {
         // even torch count: no gauge transform, no fold.
         let mut graph = not_ring(&[false, true, false, true], &[true, false, true, false]);
         assert!(!try_fold_ring(&mut graph, &mut Vec::new()));
+    }
+
+    /// Identity compare ring with the given outputs, pending
+    /// exactly at mismatches (plus `extra_pending`), tapped at
+    /// element 0 by a compare buffer and a subtract NOT gate, the
+    /// shape a memory plane presents.
+    fn comparator_ring(outputs: &[u8], extra_pending: Option<usize>) -> CompileGraph {
+        let mut graph = CompileGraph::default();
+        let n = outputs.len();
+        let elements: Vec<NodeIdx> = outputs
+            .iter()
+            .enumerate()
+            .map(|(i, output)| {
+                let mut state = NodeState::comparator(*output > 0, *output);
+                state.pending_tick =
+                    *output != outputs[(i + n - 1) % n] || extra_pending == Some(i);
+                graph.add_node(node(
+                    NodeType::Comparator {
+                        mode: ComparatorMode::Compare,
+                        far_input: None,
+                        facing_diode: false,
+                    },
+                    state,
+                ))
+            })
+            .collect();
+        for i in 0..n {
+            graph.add_edge(elements[i], elements[(i + 1) % n], CompileLink::default(0));
+        }
+        let buffer = graph.add_node(node(
+            NodeType::Comparator {
+                mode: ComparatorMode::Compare,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(outputs[0] > 0, outputs[0]),
+        ));
+        graph.add_edge(elements[0], buffer, CompileLink::default(0));
+        let constant = graph.add_node(node(NodeType::Constant, NodeState::ss(15)));
+        let not = graph.add_node(node(
+            NodeType::Comparator {
+                mode: ComparatorMode::Subtract,
+                far_input: None,
+                facing_diode: false,
+            },
+            NodeState::comparator(outputs[0] < 15, 15 - outputs[0]),
+        ));
+        graph.add_edge(constant, not, CompileLink::default(0));
+        graph.add_edge(elements[0], not, CompileLink::side(0));
+        let lamp = graph.add_node(node(NodeType::Lamp, NodeState::simple(outputs[0] > 0)));
+        graph.add_edge(buffer, lamp, CompileLink::default(0));
+        graph
+    }
+
+    #[test]
+    fn comparator_ring_multi_transition_folds_with_comparator_taps() {
+        // Three transitions, mismatches at 0/3/6, none adjacent.
+        let mut graph = comparator_ring(&[7, 7, 7, 10, 10, 10, 2, 2, 2, 2], None);
+        assert!(try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+        let loops = loop_ports(&graph);
+        assert_eq!(loops.len(), 2);
+        assert_eq!(&*loops[0].0, &[7, 7, 7, 10, 10, 10, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn comparator_ring_adjacent_mismatches_are_not_folded() {
+        // Alternating pattern: every mismatch is adjacent to the
+        // next, so sequential ticking is queue-order dependent.
+        let mut graph = comparator_ring(&[7, 10, 7, 10], None);
+        assert!(!try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+    }
+
+    #[test]
+    fn comparator_ring_spurious_pending_is_not_folded() {
+        let mut graph = comparator_ring(&[7, 7, 7, 10, 10, 10, 2, 2, 2, 2], Some(1));
+        assert!(!try_fold_comparator_ring(&mut graph, &mut Vec::new()));
     }
 
     #[test]

@@ -533,32 +533,103 @@ fn gen_not_ring(rng: &mut Rng) -> Circuit {
     }
 }
 
-/// Random comparator ring (uniform compare/subtract, identity
-/// transform) with an external write: analog Or on a default input
-/// or Subtract (clear at 15) on a side input.
+/// Random comparator ring with many transitions: the pattern is
+/// built from runs/segments of length >= 2, so mismatches (output
+/// != h(predecessor)) are never adjacent — the condition under
+/// which sequential Normal-priority ticking reproduces synchronous
+/// rotation for any queue order. Transforms: identity (compare or
+/// subtract, no side input), decay by 1 (subtract, constant side
+/// 1), and threshold (compare, constant side 8). Identity rings
+/// also get an external write: analog Or on a default input or
+/// Subtract (clear at 15) on a side input, with a possibly nonzero
+/// initial source strength. Initial tick order is shuffled, taps
+/// feed comparator buffers (so the successor search must tell the
+/// ring edge from tap edges), and a second write source sometimes
+/// drives another element.
 fn gen_comparator_ring(rng: &mut Rng) -> Circuit {
-    let n = 3 + rng.below(6) as usize;
-    let mode = if rng.coin() {
-        ComparatorMode::Subtract
-    } else {
-        ComparatorMode::Compare
+    // Segment lengths >= 2 summing to n.
+    let segments = 1 + rng.below(4) as usize;
+    let lengths: Vec<usize> = (0..segments).map(|_| 2 + rng.below(4) as usize).collect();
+    let n: usize = lengths.iter().sum();
+    let kind = rng.below(4);
+    let (mode, side_const): (ComparatorMode, u8) = match kind {
+        0 => (ComparatorMode::Compare, 0),
+        1 => (ComparatorMode::Subtract, 0),
+        2 => (ComparatorMode::Subtract, 1),
+        _ => (ComparatorMode::Compare, 8),
     };
-    let _outputs: Vec<u8> = (0..n).map(|_| rng.ss()).collect();
+    let h = |x: u8| match mode {
+        ComparatorMode::Compare => {
+            if x >= side_const {
+                x
+            } else {
+                0
+            }
+        }
+        ComparatorMode::Subtract => x.saturating_sub(side_const),
+    };
+    let mut outputs: Vec<u8> = Vec::with_capacity(n);
+    for &length in &lengths {
+        // Segment start value; inside a segment each element holds
+        // h(predecessor), so mismatches can only occur at segment
+        // starts, which are >= 2 apart.
+        let start = match kind {
+            // Threshold transform: a nonzero value below the side
+            // strength is not a fixed point, so segment values are
+            // 0 or >= 8.
+            3 => {
+                if rng.coin() {
+                    0
+                } else {
+                    8 + rng.below(8) as u8
+                }
+            }
+            _ => rng.ss(),
+        };
+        let mut value = start;
+        for _ in 0..length {
+            outputs.push(value);
+            value = h(value);
+        }
+    }
+    // External writes only fold with no constant side strength.
+    let write_count = if side_const == 0 {
+        1 + usize::from(rng.coin())
+    } else {
+        0
+    };
+    let mut write_at: Vec<usize> = Vec::new();
+    let mut write_side: Vec<bool> = Vec::new();
+    let mut source_init: Vec<u8> = Vec::new();
+    for _ in 0..write_count {
+        write_at.push(rng.below(n as u64) as usize);
+        write_side.push(mode == ComparatorMode::Subtract && rng.coin());
+        source_init.push(if rng.coin() { 0 } else { rng.ss() });
+    }
+    let expected = |i: usize| {
+        let mut value = h(outputs[(i + n - 1) % n]);
+        for (w, &at) in write_at.iter().enumerate() {
+            if at == i {
+                value = if write_side[w] {
+                    value.saturating_sub(source_init[w])
+                } else {
+                    value.max(source_init[w])
+                };
+            }
+        }
+        value
+    };
     let mut graph = CompileGraph::default();
-    // Consistent rotation needs outputs[i] == outputs[i-1]; use a
-    // single circulating value with one wavefront instead.
-    let value = rng.ss();
-    let other = rng.ss();
-    let wavefront = rng.below(n as u64) as usize;
-    let outputs: Vec<u8> = (0..n)
-        .map(|i| if i == wavefront { other } else { value })
-        .collect();
+    let constant = (side_const > 0).then(|| {
+        let mut node = node(CompileNodeType::Constant, NodeState::ss(side_const));
+        node.block.push((BlockPos::new(-1, 0, 0), 0));
+        graph.add_node(node)
+    });
     let mut ticks = Vec::new();
     let elements: Vec<NodeIdx> = (0..n)
         .map(|i| {
             let mut element = comparator(mode, outputs[i]);
-            let expected = outputs[(i + n - 1) % n];
-            let pending = outputs[i] != expected;
+            let pending = outputs[i] != expected(i);
             let pos = BlockPos::new(i as i32, 0, 0);
             element.block.push((pos, 0));
             element.state.pending_tick = pending;
@@ -572,25 +643,43 @@ fn gen_comparator_ring(rng: &mut Rng) -> Circuit {
             graph.add_node(element)
         })
         .collect();
+    // Shuffle initial tick order: equivalence must not depend on it.
+    for i in (1..ticks.len()).rev() {
+        let j = rng.below(i as u64 + 1) as usize;
+        ticks.swap(i, j);
+    }
     for i in 0..n {
         graph.add_edge(elements[i], elements[(i + 1) % n], CompileLink::default(0));
+        if let Some(constant) = constant {
+            graph.add_edge(constant, elements[i], CompileLink::side(0));
+        }
     }
     let mut sinks = Vec::new();
-    for _ in 0..1 + rng.below(2) {
+    for _ in 0..1 + rng.below(3) {
         let tap_at = rng.below(n as u64) as usize;
-        let lamp = graph.add_node(comparator(ComparatorMode::Compare, outputs[tap_at]));
-        graph.add_edge(elements[tap_at], lamp, CompileLink::default(0));
-        sinks.push(lamp);
+        // Wire sink: observes the exact tap strength at tick
+        // boundaries. A comparator sink would instead sample the
+        // tap mid-tick, and whether it ticks before or after the
+        // ring element / read port in the Normal queue is the
+        // documented same-tick ordering approximation, not ring
+        // pattern equivalence.
+        let sink = graph.add_node(node(
+            CompileNodeType::Wire,
+            NodeState::comparator(outputs[tap_at] > 0, outputs[tap_at]),
+        ));
+        graph.add_edge(elements[tap_at], sink, CompileLink::default(0));
+        sinks.push(sink);
     }
     let mut sources = Vec::new();
-    let source = graph.add_node(comparator(ComparatorMode::Compare, 0));
-    let write_at = rng.below(n as u64) as usize;
-    if mode == ComparatorMode::Subtract && rng.coin() {
-        graph.add_edge(source, elements[write_at], CompileLink::side(0));
-    } else {
-        graph.add_edge(source, elements[write_at], CompileLink::default(0));
+    for w in 0..write_count {
+        let source = graph.add_node(comparator(ComparatorMode::Compare, source_init[w]));
+        if write_side[w] {
+            graph.add_edge(source, elements[write_at[w]], CompileLink::side(0));
+        } else {
+            graph.add_edge(source, elements[write_at[w]], CompileLink::default(0));
+        }
+        sources.push(source);
     }
-    sources.push(source);
     Circuit {
         graph,
         sources,
@@ -1469,6 +1558,7 @@ fn perf_measurements() {
         nodes: usize,
         links: usize,
         compile_time: Duration,
+        def_stats: super::node::LutDefStats,
     }
 
     fn build(mut circuit: Circuit, config: Config) -> Built {
@@ -1513,6 +1603,12 @@ fn perf_measurements() {
             circuit.ticks,
             &CompilerOptions {
                 relaxed: config == Config::AbstractRelaxed,
+                // Profiling on for the breakdown/hot-cold lines;
+                // its overhead is part of what this measures.
+                profiling: crate::ProfilingConfig {
+                    enabled: std::env::var("PERF_PROFILE").is_ok_and(|v| v != "0"),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             Arc::new(TaskMonitor::default()),
@@ -1524,6 +1620,7 @@ fn perf_measurements() {
             .map(|idx| order.iter().position(|i| i == idx).unwrap())
             .collect();
         let sinks = sinks.iter().map(|&i| backend.nodes.get(i)).collect();
+        let def_stats = backend.lut_states.def_stats();
         Built {
             backend,
             sources,
@@ -1531,6 +1628,7 @@ fn perf_measurements() {
             nodes,
             links,
             compile_time: start.elapsed(),
+            def_stats,
         }
     }
 
@@ -1582,10 +1680,12 @@ fn perf_measurements() {
                 let mut tick_times = Vec::new();
                 let mut compile_times = Vec::new();
                 let (mut nodes, mut links) = (0, 0);
+                let mut def_stats = super::node::LutDefStats::default();
                 for _ in 0..5 {
                     let mut built = build(build_circuit(), config);
                     nodes = built.nodes;
                     links = built.links;
+                    def_stats = built.def_stats;
                     compile_times.push(built.compile_time);
                     tick_times.push(run_ticks(&mut built, activity, ticks));
                 }
@@ -1622,14 +1722,78 @@ fn perf_measurements() {
                         }
                     }
                 }
+                // Breakdown: working set and what actually moves
+                // per tick, from the check run's counters.
+                let bstats = check.backend.stats();
+                let counters = check.backend.counters();
+                let (sched_push, sched_pop) = check.backend.scheduler_counters();
+                let kinds = |counts: &[u64; 15]| {
+                    super::NODE_KIND_NAMES
+                        .iter()
+                        .zip(counts.iter())
+                        .filter(|(_, count)| **count > 0)
+                        .map(|(name, count)| format!("{name}={:.1}", *count as f64 / ticks as f64))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let node_kinds = super::NODE_KIND_NAMES
+                    .iter()
+                    .zip(bstats.nodes_by_kind.iter())
+                    .filter(|(_, count)| **count > 0)
+                    .map(|(name, count)| format!("{name}={count}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                eprintln!(
+                    "stats {name} {} {} working_set={}B nodes={}B links={}B blocks={}B pos_map={}B lut_state={}B sched={}B allocs~{} node_size={} lut_state_sizes={}/{}/{} kinds[{node_kinds}] tick_nodes/tick={:.1} [{}] updates/tick={:.1} [{}] notif/tick={:.1} sched_push/tick={:.1} sched_pop/tick={:.1}",
+                    activity.name(),
+                    config.name(),
+                    bstats.total_bytes,
+                    bstats.node_bytes,
+                    bstats.link_bytes,
+                    bstats.block_bytes,
+                    bstats.pos_map_bytes,
+                    bstats.lut_state_bytes,
+                    bstats.scheduler_bytes,
+                    bstats.heap_allocs,
+                    bstats.node_size,
+                    bstats.lut1_state_size,
+                    bstats.lut2_state_size,
+                    bstats.typed_lut_state_size,
+                    counters.total_tick_nodes() as f64 / ticks as f64,
+                    kinds(&counters.tick_nodes),
+                    counters.total_updates() as f64 / ticks as f64,
+                    kinds(&counters.updates),
+                    counters.notifications as f64 / ticks as f64,
+                    sched_push as f64 / ticks as f64,
+                    sched_pop as f64 / ticks as f64,
+                );
+                if name.contains("cpu_large") && config == Config::Abstract {
+                    for line in check.backend.hot_cold_report().lines() {
+                        eprintln!("hotcold {name} {} {line}", activity.name());
+                    }
+                    if let Ok(path) = std::env::var("PERF_DOT") {
+                        let _ = std::fs::write(
+                            format!("{path}-{name}-{}.dot", activity.name()),
+                            format!("{}", check.backend),
+                        );
+                    }
+                }
                 let tick_med = median(tick_times);
                 eprintln!(
-                    "perf {name} {} {} nodes={nodes} links={links} compile={:.2?} ticks={ticks} tick_total={:.2?} ns/tick={:.0}",
+                    "perf {name} {} {} nodes={nodes} links={links} compile={:.2?} ticks={ticks} tick_total={:.2?} ns/tick={:.0} lut_defs(l1 {}/{}, l2 {}/{}, typed {}/{}) def_bytes shared={} unshared={}",
                     activity.name(),
                     config.name(),
                     median(compile_times),
                     tick_med,
                     tick_med.as_nanos() as f64 / ticks as f64,
+                    def_stats.lut1_instances,
+                    def_stats.lut1_unique,
+                    def_stats.lut2_instances,
+                    def_stats.lut2_unique,
+                    def_stats.typed_instances,
+                    def_stats.typed_unique,
+                    def_stats.shared_bytes,
+                    def_stats.unshared_bytes,
                 );
             }
         }
@@ -1920,6 +2084,67 @@ fn perf_measurements() {
             });
         }
     }
+
+    // Many identical parts: 100 copies of one non-formula sampled
+    // AnalogLut2 (256-entry table) and 100 copies of one 6-input
+    // Bool TypedLut (64 entries), each with its own sources so
+    // Coalesce cannot merge the instances. This is the interning
+    // measurement: def_bytes shared vs unshared.
+    measure("identical_luts_100", 20_000, &[Dense, Sparse], || {
+        use crate::compile_graph::TypedInput;
+        let mut graph = CompileGraph::default();
+        let mut sources = Vec::new();
+        let mut sinks = Vec::new();
+        let mut table = Box::new([0u8; 256]);
+        for a in 0..16usize {
+            for b in 0..16usize {
+                table[a * 16 + b] = ((a * 7 + b * 3) % 16) as u8;
+            }
+        }
+        let typed_table: Box<[u8]> = (0..64u8)
+            .map(|i| if i.count_ones() % 2 == 1 { 15 } else { 0 })
+            .collect();
+        for _ in 0..100 {
+            let (lever_a, a) = source_node(&mut graph, 9);
+            let (lever_b, b) = source_node(&mut graph, 5);
+            let initial = table[9 * 16 + 5];
+            let lut = graph.add_node(node(
+                CompileNodeType::AnalogLut2 {
+                    table: table.clone(),
+                    stages: Vec::new(),
+                    delay: 2,
+                    sampled: true,
+                },
+                NodeState::ss(initial),
+            ));
+            graph.add_edge(a, lut, CompileLink::default(0));
+            graph.add_edge(b, lut, CompileLink::side(0));
+            let lamp = graph.add_node(node(CompileNodeType::Lamp, NodeState::simple(initial > 0)));
+            graph.add_edge(lut, lamp, CompileLink::default(0));
+            sources.extend([lever_a, lever_b]);
+            sinks.push(lamp);
+
+            let typed = graph.add_node(node(
+                CompileNodeType::TypedLut {
+                    table: typed_table.clone(),
+                    inputs: vec![TypedInput::bool(); 6].into(),
+                    delay: 2,
+                },
+                NodeState::ss(0),
+            ));
+            for slot in 0..6u8 {
+                let mut lever = node(CompileNodeType::Lever, NodeState::simple(false));
+                lever.is_input = true;
+                let lever = graph.add_node(lever);
+                graph.add_edge(lever, typed, CompileLink::typed_input(slot));
+                sources.push(lever);
+            }
+            let lamp = graph.add_node(node(CompileNodeType::Lamp, NodeState::simple(false)));
+            graph.add_edge(typed, lamp, CompileLink::default(0));
+            sinks.push(lamp);
+        }
+        circuit((sources, sinks), graph, Vec::new())
+    });
 
     // Everything at once.
     measure("mixed", 20_000, &all, || {
