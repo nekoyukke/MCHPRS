@@ -477,6 +477,27 @@ impl DirectBackend {
     /// guards also cover inconsistent initial state: if the
     /// node's current output disagrees with what an evaluation
     /// would schedule, the evaluation runs.
+    ///
+    /// Boolean classes (torch/repeater/lamp/bool sink) only ever
+    /// read bucket 0 (`u16::MAX - nonzero_count`), so only that
+    /// bucket is maintained for them: a notification that does
+    /// not cross zero changes no maintained state at all, and a
+    /// crossing one is a single saturating step. The nonzero
+    /// buckets of a boolean node are stale after compile; no
+    /// reader consults them (tick/update read the boolean, JIT
+    /// code reads bucket 0 for these kinds and maintains all
+    /// buckets on its own notifications, which keeps bucket 0
+    /// exact either way). Exact classes (comparator/wire/LUT)
+    /// maintain all buckets and the cached maxima.
+    ///
+    /// For torch/repeater/comparator/lamp the evaluation is a
+    /// single schedule (or the lamp's immediate turn-on) whose
+    /// condition the skip decision has already computed, so
+    /// decision and evaluation merge into this one pass instead
+    /// of re-deriving everything in `update_node`; the return
+    /// value then reports that nothing is left for the caller.
+    /// Boundary notifications into a JIT segment
+    /// (`force_evaluate`) never merge: native code evaluates.
     #[inline(always)]
     fn apply_input_change(
         &mut self,
@@ -486,147 +507,276 @@ impl DirectBackend {
         new_decayed: u8,
         force_evaluate: bool,
     ) -> bool {
-        let node = &mut self.nodes[update];
-        let class = node.skip_class;
-        // Native JIT code maintains the count buckets but not
-        // the cached maxima; refresh before trusting them.
-        if class >= 3 && self.jit_segments.is_some() {
-            node.default_input_power = last_index_positive(&node.default_inputs.ss_counts) as u8;
-            node.side_input_power = last_index_positive(&node.side_inputs.ss_counts) as u8;
+        enum Merged {
+            Noop,
+            Schedule(usize, TickPriority),
+            Repeater {
+                locked: bool,
+                schedule: Option<(usize, TickPriority)>,
+            },
+            LampOn,
         }
-        let cached_max = if class >= 3 {
-            if side {
-                node.side_input_power
-            } else {
-                node.default_input_power
-            }
-        } else {
-            0
-        };
-        // Boolean flip is only possible when this link crosses
-        // zero; only then is bucket 0 consulted.
-        let crossing = (old_decayed == 0) != (new_decayed == 0);
-        let bool_before = crossing
-            && if side {
-                node.side_inputs.ss_counts[0] != u16::MAX
-            } else {
-                node.default_inputs.ss_counts[0] != u16::MAX
-            };
-        let inputs = if side {
-            &mut node.side_inputs
-        } else {
-            &mut node.default_inputs
-        };
-        // Saturating: counts cap at u16::MAX for absurd fan-in
-        // (see compile.rs); never wrap or panic here. Decayed
-        // strengths are at most 15 by construction
-        // (`saturating_sub` of a strength), so the bucket index
-        // is in bounds.
-        debug_assert!(old_decayed <= 15 && new_decayed <= 15);
-        // Safety: see above.
-        unsafe {
-            let count = inputs.ss_counts.get_unchecked_mut(old_decayed as usize);
-            *count = count.saturating_sub(1);
-            let count = inputs.ss_counts.get_unchecked_mut(new_decayed as usize);
-            *count = count.saturating_add(1);
-        }
-        let bool_changed = crossing && bool_before != (inputs.ss_counts[0] != u16::MAX);
-        // Effective maximum after the change, from the cache:
-        // only a fall of the unique maximum needs a bucket scan.
-        let max_changed = if class < 3 {
-            false
-        } else {
-            let (max_after, changed) = if new_decayed > cached_max {
-                (new_decayed, true)
-            } else if old_decayed == cached_max && new_decayed < old_decayed {
-                if inputs.ss_counts[old_decayed as usize] > 0 {
-                    (cached_max, false)
+        let (evaluate, merged) = {
+            let node = &mut self.nodes[update];
+            let class = node.skip_class;
+            // Boolean flip is only possible when this link
+            // crosses zero; only then can bucket 0 move.
+            let crossing = (old_decayed == 0) != (new_decayed == 0);
+            if matches!(class, 1 | 2 | 4 | 5) {
+                let inputs = if side {
+                    &mut node.side_inputs
                 } else {
-                    (last_index_positive(&inputs.ss_counts) as u8, true)
-                }
-            } else {
-                (cached_max, false)
-            };
-            if side {
-                node.side_input_power = max_after;
-            } else {
-                node.default_input_power = max_after;
-            }
-            changed
-        };
-        // A native segment evaluation can cascade to downstream
-        // immediate nodes, so a boundary notification into a
-        // segment is never skipped even when the target's own
-        // decision would be a no-op.
-        let evaluate = force_evaluate
-            || match class {
-                // Torch: boolean input flip, unless pending; the
-                // powered check covers inconsistent initial state.
-                1 => {
-                    !node.pending_tick
-                        && ((!side && bool_changed)
-                            || node.powered == (node.default_inputs.ss_counts[0] != u16::MAX))
-                }
-                2 => {
-                    if side {
-                        bool_changed
-                            || (!node.locked
-                                && !node.pending_tick
-                                && node.powered != (node.default_inputs.ss_counts[0] != u16::MAX))
+                    &mut node.default_inputs
+                };
+                let bool_before = inputs.ss_counts[0] != u16::MAX;
+                if crossing {
+                    // Bucket 0 encodes `MAX - nonzero_count`.
+                    if old_decayed == 0 {
+                        inputs.ss_counts[0] = inputs.ss_counts[0].saturating_sub(1);
                     } else {
-                        !node.locked
-                            && !node.pending_tick
-                            && (bool_changed
-                                || node.powered != (node.default_inputs.ss_counts[0] != u16::MAX))
+                        inputs.ss_counts[0] = inputs.ss_counts[0].saturating_add(1);
                     }
                 }
-                3 => {
-                    if node.pending_tick {
-                        false
-                    } else if max_changed {
-                        true
-                    } else if let NodeType::Comparator {
-                        mode, far_input, ..
-                    } = node.ty
-                    {
-                        let mut input = node.default_input_power;
-                        if let Some(far) = far_input
-                            && input < 15
-                        {
-                            input = far.get();
+                let bool_after = inputs.ss_counts[0] != u16::MAX;
+                let bool_changed = crossing && bool_before != bool_after;
+                // The decision reads the default boolean; on a
+                // side notification that is the other bucket.
+                let default_bool = if side {
+                    node.default_inputs.ss_counts[0] != u16::MAX
+                } else {
+                    bool_after
+                };
+                let evaluate = force_evaluate
+                    || match class {
+                        // Torch: boolean input flip, unless
+                        // pending; the powered check covers
+                        // inconsistent initial state.
+                        1 => {
+                            !node.pending_tick
+                                && ((!side && bool_changed) || node.powered == default_bool)
                         }
-                        calculate_comparator_output(mode, input, node.side_input_power)
-                            != node.output_power
-                    } else {
-                        true
+                        2 => {
+                            if side {
+                                bool_changed
+                                    || (!node.locked
+                                        && !node.pending_tick
+                                        && node.powered != default_bool)
+                            } else {
+                                !node.locked
+                                    && !node.pending_tick
+                                    && (bool_changed || node.powered != default_bool)
+                            }
+                        }
+                        // Lamp / bool sink: lit state must match
+                        // the boolean input; evaluating while lit
+                        // with input off schedules the (duplicate)
+                        // depower, as the interpreter always did.
+                        _ => node.powered != default_bool,
+                    };
+                let merged = if !evaluate || force_evaluate {
+                    None
+                } else {
+                    match class {
+                        1 => Some(if node.powered != !default_bool {
+                            Merged::Schedule(1, TickPriority::Normal)
+                        } else {
+                            Merged::Noop
+                        }),
+                        2 => {
+                            let side_bool = if side {
+                                bool_after
+                            } else {
+                                node.side_inputs.ss_counts[0] != u16::MAX
+                            };
+                            let schedule =
+                                if !side_bool && !node.pending_tick && node.powered != default_bool
+                                {
+                                    let (delay, facing_diode) = match node.ty {
+                                        NodeType::Repeater {
+                                            delay,
+                                            facing_diode,
+                                        } => (delay as usize, facing_diode),
+                                        _ => (1, false),
+                                    };
+                                    let priority = if facing_diode {
+                                        TickPriority::Highest
+                                    } else if !default_bool {
+                                        TickPriority::Higher
+                                    } else {
+                                        TickPriority::High
+                                    };
+                                    Some((delay, priority))
+                                } else {
+                                    None
+                                };
+                            Some(Merged::Repeater {
+                                locked: side_bool,
+                                schedule,
+                            })
+                        }
+                        4 => {
+                            if node.powered && !default_bool {
+                                Some(Merged::Schedule(2, TickPriority::Normal))
+                            } else if !node.powered && default_bool {
+                                Some(Merged::LampOn)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     }
+                };
+                (evaluate, merged)
+            } else {
+                // Native JIT code maintains the count buckets
+                // but not the cached maxima; refresh before
+                // trusting them.
+                if class >= 3 && self.jit_segments.is_some() {
+                    node.default_input_power =
+                        last_index_positive(&node.default_inputs.ss_counts) as u8;
+                    node.side_input_power = last_index_positive(&node.side_inputs.ss_counts) as u8;
                 }
-                // Lamp: lit state must match the boolean input;
-                // evaluating while lit with input off schedules the
-                // (duplicate) depower, as the interpreter always did.
-                4 => node.powered != (node.default_inputs.ss_counts[0] != u16::MAX),
-                5 => node.powered != (node.default_inputs.ss_counts[0] != u16::MAX),
-                // Wire ignores side inputs; a staged LUT's update
-                // bookkeeping is generation-dependent, so side
-                // notifications to it still evaluate.
-                6 => {
-                    if node.kind_index == 8 {
-                        !side && (max_changed || node.output_power != node.default_input_power)
+                let cached_max = if class >= 3 {
+                    if side {
+                        node.side_input_power
                     } else {
-                        side || max_changed
+                        node.default_input_power
                     }
+                } else {
+                    0
+                };
+                let inputs = if side {
+                    &mut node.side_inputs
+                } else {
+                    &mut node.default_inputs
+                };
+                // Saturating: counts cap at u16::MAX for absurd
+                // fan-in (see compile.rs); never wrap or panic
+                // here. Decayed strengths are at most 15 by
+                // construction (`saturating_sub` of a strength),
+                // so the bucket index is in bounds.
+                debug_assert!(old_decayed <= 15 && new_decayed <= 15);
+                // Safety: see above.
+                unsafe {
+                    let count = inputs.ss_counts.get_unchecked_mut(old_decayed as usize);
+                    *count = count.saturating_sub(1);
+                    let count = inputs.ss_counts.get_unchecked_mut(new_decayed as usize);
+                    *count = count.saturating_add(1);
                 }
-                7 => max_changed,
-                _ => true,
-            };
-        // Counter gating: skipped notifications are not
-        // counted as updates (notifications are counted
-        // separately at the call site); counting every skipped
-        // notification cost more than the evaluation it saved.
+                // Effective maximum after the change, from the
+                // cache: only a fall of the unique maximum needs
+                // a bucket scan.
+                let max_changed = if class < 3 {
+                    false
+                } else {
+                    let (max_after, changed) = if new_decayed > cached_max {
+                        (new_decayed, true)
+                    } else if old_decayed == cached_max && new_decayed < old_decayed {
+                        if inputs.ss_counts[old_decayed as usize] > 0 {
+                            (cached_max, false)
+                        } else {
+                            (last_index_positive(&inputs.ss_counts) as u8, true)
+                        }
+                    } else {
+                        (cached_max, false)
+                    };
+                    if side {
+                        node.side_input_power = max_after;
+                    } else {
+                        node.default_input_power = max_after;
+                    }
+                    changed
+                };
+                // Comparator evaluation only schedules when the
+                // computed output differs, so compare exactly
+                // instead of evaluating on every maximum move
+                // (about half of comparator evaluations on a
+                // real CPU scheduled nothing).
+                let comparator_schedule = if class == 3 && !node.pending_tick {
+                    match node.ty {
+                        NodeType::Comparator {
+                            mode,
+                            far_input,
+                            facing_diode,
+                        } => {
+                            let mut input = node.default_input_power;
+                            if let Some(far) = far_input
+                                && input < 15
+                            {
+                                input = far.get();
+                            }
+                            (calculate_comparator_output(mode, input, node.side_input_power)
+                                != node.output_power)
+                                .then_some(if facing_diode {
+                                    TickPriority::High
+                                } else {
+                                    TickPriority::Normal
+                                })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let evaluate = force_evaluate
+                    || match class {
+                        3 => comparator_schedule.is_some(),
+                        // Wire ignores side inputs; a staged LUT's
+                        // update bookkeeping is generation-dependent,
+                        // so side notifications to it still evaluate.
+                        6 => {
+                            if node.kind_index == 8 {
+                                !side
+                                    && (max_changed
+                                        || node.output_power != node.default_input_power)
+                            } else {
+                                side || max_changed
+                            }
+                        }
+                        7 => max_changed,
+                        _ => true,
+                    };
+                let merged = if evaluate && !force_evaluate {
+                    comparator_schedule.map(|priority| Merged::Schedule(1, priority))
+                } else {
+                    None
+                };
+                (evaluate, merged)
+            }
+        };
+        // Counter gating: skipped notifications are not counted
+        // as updates (notifications are counted separately at
+        // the call site); counting every skipped notification
+        // cost more than the evaluation it saved.
         if evaluate {
             self.record_update(update);
         }
-        evaluate
+        match merged {
+            Some(Merged::Noop) => false,
+            Some(Merged::Schedule(delay, priority)) => {
+                self.nodes[update].pending_tick = true;
+                self.scheduler.schedule_tick(update, delay, priority);
+                false
+            }
+            Some(Merged::Repeater { locked, schedule }) => {
+                self.nodes[update].locked = locked;
+                if let Some((delay, priority)) = schedule {
+                    self.nodes[update].pending_tick = true;
+                    self.scheduler.schedule_tick(update, delay, priority);
+                }
+                false
+            }
+            Some(Merged::LampOn) => {
+                let node = &mut self.nodes[update];
+                node.powered = true;
+                if !node.changed {
+                    node.changed = true;
+                    self.changed_nodes.push(update.index() as u32);
+                }
+                false
+            }
+            None => evaluate,
+        }
     }
 
     /// Run the interpreter update for a target whose evaluation
