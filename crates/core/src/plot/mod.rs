@@ -728,6 +728,7 @@ impl Plot {
             crate::config::CONFIG.redpiler_auto_cone_max_outputs,
             crate::config::CONFIG.redpiler_profit_min_saving_per_mille,
             crate::config::CONFIG.redpiler_adder_max_combinations,
+            crate::config::CONFIG.redpiler_abstract_budget_ms,
         );
         options.profiling = mchprs_redpiler::ProfilingConfig::from_config_values(
             crate::config::CONFIG.redpiler_profiling_enabled,

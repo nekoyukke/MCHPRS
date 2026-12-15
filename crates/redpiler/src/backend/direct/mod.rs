@@ -37,24 +37,6 @@ use tracing::{debug, warn};
 #[derive(Default, Clone)]
 struct Queues(Vec<u32>);
 
-impl Queues {
-    #[inline(always)]
-    fn drain_each<F: FnMut(NodeId, TickPriority)>(&mut self, mut f: F) {
-        for (priority_index, priority) in TickScheduler::priorities().into_iter().enumerate() {
-            for entry in self.0.iter() {
-                if (entry & 0b11) as usize == priority_index {
-                    // Safety: entries are packed from a NodeId.
-                    f(
-                        unsafe { NodeId::from_index((entry >> 2) as usize) },
-                        priority,
-                    );
-                }
-            }
-        }
-        self.0.clear();
-    }
-}
-
 struct TickScheduler {
     queues_deque: [Queues; Self::NUM_QUEUES],
     pos: usize,
@@ -62,6 +44,7 @@ struct TickScheduler {
     /// Measurement counters (see `RuntimeCounters`).
     pushes: u64,
     pops: u64,
+    counters_enabled: bool,
     /// Per-node scheduler pushes for hot/cold profiling; empty
     /// unless profiling is enabled (see `ProfilingConfig`).
     pushes_by_node: Vec<u32>,
@@ -82,6 +65,7 @@ impl Default for TickScheduler {
             pending: 0,
             pushes: 0,
             pops: 0,
+            counters_enabled: false,
             pushes_by_node: Vec::new(),
             jit_slots: 0,
         }
@@ -140,7 +124,9 @@ impl TickScheduler {
     fn schedule_tick(&mut self, node: NodeId, delay: usize, priority: TickPriority) {
         debug_assert!(delay < Self::NUM_QUEUES);
         self.pending += 1;
-        self.pushes += 1;
+        if self.counters_enabled {
+            self.pushes += 1;
+        }
         if let Some(count) = self.pushes_by_node.get_mut(node.index()) {
             *count = count.saturating_add(1);
         }
@@ -169,7 +155,9 @@ impl TickScheduler {
         let queues = mem::take(&mut self.queues_deque[self.pos]);
         let popped = queues.0.len();
         self.pending -= popped;
-        self.pops += popped as u64;
+        if self.counters_enabled {
+            self.pops += popped as u64;
+        }
         queues
     }
 
@@ -293,7 +281,8 @@ pub(crate) const NODE_KIND_NAMES: [&str; 16] = [
     "adder",
 ];
 
-/// Always-on runtime measurement counters: one array increment
+/// Runtime measurement counters (maintained only when
+/// profiling or JIT measurement is enabled): one array increment
 /// per event, no allocation, no semantic effect. They answer
 /// "what actually moves per tick" on a real circuit — node ticks
 /// and downstream updates by kind, forward-link notifications,
@@ -389,6 +378,11 @@ pub struct DirectBackend {
     /// Per-node state for LUT nodes.
     lut_states: LutStates,
     counters: RuntimeCounters,
+    /// Counter gating: runtime counters are only maintained
+    /// when profiling or JIT measurement is enabled. Always-on
+    /// increments cost more than the evaluation skip saves on
+    /// a real CPU (measured); `counters()` reads zero otherwise.
+    counters_enabled: bool,
     profiling: crate::ProfilingConfig,
     jit_config: crate::JitConfig,
     jit_segments: Option<jit::CompiledSegments>,
@@ -427,6 +421,15 @@ pub struct DirectBackend {
     /// installed (see `jit::SampledShadow`).
     jit_shadows: Vec<jit::SampledShadow>,
     activity: Vec<NodeActivity>,
+    /// Nodes whose block state changed since the last flush, in
+    /// first-change order. Flush used to scan every node (858us
+    /// on a 151k-node real CPU, called after every tick batch);
+    /// this list is appended only on a false->true transition of
+    /// `Node::changed`, so it holds each dirty node once.
+    /// Native JIT code sets `Node::changed` directly, so flush
+    /// rescans for those while segments are installed (JIT is
+    /// opt-in and gate-limited; the interpreter path never scans).
+    changed_nodes: Vec<u32>,
     /// Ticks since compile (or since the profiling window reset).
     profile_ticks: u64,
     /// Relaxed tick-boundary semantics (see `CompilerOptions`).
@@ -440,6 +443,217 @@ pub struct DirectBackend {
 impl DirectBackend {
     fn schedule_tick(&mut self, node_id: NodeId, delay: usize, priority: TickPriority) {
         self.scheduler.schedule_tick(node_id, delay, priority);
+    }
+
+    #[inline(always)]
+    fn mark_changed(&mut self, node_id: NodeId) {
+        if !self.nodes[node_id].changed {
+            self.nodes[node_id].changed = true;
+            self.changed_nodes.push(node_id.index() as u32);
+        }
+    }
+
+    #[inline(always)]
+    fn record_update(&mut self, node_id: NodeId) {
+        if self.counters_enabled {
+            self.counters.updates[self.nodes[node_id].kind_index as usize] += 1;
+        }
+        if !self.activity.is_empty() {
+            let activity = &mut self.activity[node_id.index()];
+            activity.updates = activity.updates.saturating_add(1);
+        }
+    }
+
+    /// Apply one link notification to the target's input counts
+    /// and decide whether evaluating the target can change
+    /// anything. Most notifications on a real CPU cannot: a
+    /// torch whose boolean input did not flip, a locked or
+    /// pending repeater, a pending comparator, or any node
+    /// whose effective input maximum did not move evaluates to
+    /// a no-op (measured: 62-63% of all updates on Frostbyte /
+    /// BatPU-2). Counts and counters are maintained either way,
+    /// so later notifications and hot/cold accounting see the
+    /// same state; only the evaluation call is skipped. The
+    /// guards also cover inconsistent initial state: if the
+    /// node's current output disagrees with what an evaluation
+    /// would schedule, the evaluation runs.
+    #[inline(always)]
+    fn apply_input_change(
+        &mut self,
+        update: NodeId,
+        side: bool,
+        old_decayed: u8,
+        new_decayed: u8,
+        force_evaluate: bool,
+    ) -> bool {
+        let node = &mut self.nodes[update];
+        let class = node.skip_class;
+        // Native JIT code maintains the count buckets but not
+        // the cached maxima; refresh before trusting them.
+        if class >= 3 && self.jit_segments.is_some() {
+            node.default_input_power = last_index_positive(&node.default_inputs.ss_counts) as u8;
+            node.side_input_power = last_index_positive(&node.side_inputs.ss_counts) as u8;
+        }
+        let cached_max = if class >= 3 {
+            if side {
+                node.side_input_power
+            } else {
+                node.default_input_power
+            }
+        } else {
+            0
+        };
+        // Boolean flip is only possible when this link crosses
+        // zero; only then is bucket 0 consulted.
+        let crossing = (old_decayed == 0) != (new_decayed == 0);
+        let bool_before = crossing
+            && if side {
+                node.side_inputs.ss_counts[0] != u16::MAX
+            } else {
+                node.default_inputs.ss_counts[0] != u16::MAX
+            };
+        let inputs = if side {
+            &mut node.side_inputs
+        } else {
+            &mut node.default_inputs
+        };
+        // Saturating: counts cap at u16::MAX for absurd fan-in
+        // (see compile.rs); never wrap or panic here. Decayed
+        // strengths are at most 15 by construction
+        // (`saturating_sub` of a strength), so the bucket index
+        // is in bounds.
+        debug_assert!(old_decayed <= 15 && new_decayed <= 15);
+        // Safety: see above.
+        unsafe {
+            let count = inputs.ss_counts.get_unchecked_mut(old_decayed as usize);
+            *count = count.saturating_sub(1);
+            let count = inputs.ss_counts.get_unchecked_mut(new_decayed as usize);
+            *count = count.saturating_add(1);
+        }
+        let bool_changed = crossing && bool_before != (inputs.ss_counts[0] != u16::MAX);
+        // Effective maximum after the change, from the cache:
+        // only a fall of the unique maximum needs a bucket scan.
+        let max_changed = if class < 3 {
+            false
+        } else {
+            let (max_after, changed) = if new_decayed > cached_max {
+                (new_decayed, true)
+            } else if old_decayed == cached_max && new_decayed < old_decayed {
+                if inputs.ss_counts[old_decayed as usize] > 0 {
+                    (cached_max, false)
+                } else {
+                    (last_index_positive(&inputs.ss_counts) as u8, true)
+                }
+            } else {
+                (cached_max, false)
+            };
+            if side {
+                node.side_input_power = max_after;
+            } else {
+                node.default_input_power = max_after;
+            }
+            changed
+        };
+        // A native segment evaluation can cascade to downstream
+        // immediate nodes, so a boundary notification into a
+        // segment is never skipped even when the target's own
+        // decision would be a no-op.
+        let evaluate = force_evaluate
+            || match class {
+                // Torch: boolean input flip, unless pending; the
+                // powered check covers inconsistent initial state.
+                1 => {
+                    !node.pending_tick
+                        && ((!side && bool_changed)
+                            || node.powered == (node.default_inputs.ss_counts[0] != u16::MAX))
+                }
+                2 => {
+                    if side {
+                        bool_changed
+                            || (!node.locked
+                                && !node.pending_tick
+                                && node.powered != (node.default_inputs.ss_counts[0] != u16::MAX))
+                    } else {
+                        !node.locked
+                            && !node.pending_tick
+                            && (bool_changed
+                                || node.powered != (node.default_inputs.ss_counts[0] != u16::MAX))
+                    }
+                }
+                3 => {
+                    if node.pending_tick {
+                        false
+                    } else if max_changed {
+                        true
+                    } else if let NodeType::Comparator {
+                        mode, far_input, ..
+                    } = node.ty
+                    {
+                        let mut input = node.default_input_power;
+                        if let Some(far) = far_input
+                            && input < 15
+                        {
+                            input = far.get();
+                        }
+                        calculate_comparator_output(mode, input, node.side_input_power)
+                            != node.output_power
+                    } else {
+                        true
+                    }
+                }
+                // Lamp: lit state must match the boolean input;
+                // evaluating while lit with input off schedules the
+                // (duplicate) depower, as the interpreter always did.
+                4 => node.powered != (node.default_inputs.ss_counts[0] != u16::MAX),
+                5 => node.powered != (node.default_inputs.ss_counts[0] != u16::MAX),
+                // Wire ignores side inputs; a staged LUT's update
+                // bookkeeping is generation-dependent, so side
+                // notifications to it still evaluate.
+                6 => {
+                    if node.kind_index == 8 {
+                        !side && (max_changed || node.output_power != node.default_input_power)
+                    } else {
+                        side || max_changed
+                    }
+                }
+                7 => max_changed,
+                _ => true,
+            };
+        // Counter gating: skipped notifications are not
+        // counted as updates (notifications are counted
+        // separately at the call site); counting every skipped
+        // notification cost more than the evaluation it saved.
+        if evaluate {
+            self.record_update(update);
+        }
+        evaluate
+    }
+
+    /// Run the interpreter update for a target whose evaluation
+    /// was not skipped, recording a newly-changed node for flush.
+    #[inline(always)]
+    fn run_update(&mut self, update: NodeId, typed_input: Option<(u8, u8)>) {
+        let was_changed = self.nodes[update].changed;
+        update::update_node(
+            &mut self.scheduler,
+            &mut self.noteblock_info,
+            &mut self.lut_states.lut1,
+            &mut self.lut_states.lut2,
+            &self.lut_states.typed_lut,
+            &mut self.lut_states.typed_lut_groups,
+            &self.lut_states.adder,
+            &mut self.lut_states.adder_groups,
+            &mut self.lut_states.loops,
+            &mut self.lut_states.loop_groups,
+            &self.lut_states.loop_readers,
+            self.tick_gen,
+            &mut self.nodes,
+            update,
+            typed_input,
+        );
+        if !was_changed && self.nodes[update].changed {
+            self.changed_nodes.push(update.index() as u32);
+        }
     }
 
     /// Tick-loop JIT lifecycle, driven at tick boundaries:
@@ -597,6 +811,10 @@ impl DirectBackend {
             output_power: 0,
             changed: false,
             pending_tick: false,
+            default_input_power: 0,
+            side_input_power: 0,
+            kind_index: 0,
+            skip_class: 0,
         };
         let base = &node as *const Node as usize;
         let offset = |ptr: *const bool| ptr as usize - base;
@@ -1182,14 +1400,16 @@ impl DirectBackend {
 
     #[inline]
     fn bump_tick(&mut self, node: NodeId) {
-        if let Some(activity) = self.activity.get_mut(node.index()) {
+        if !self.activity.is_empty() {
+            let activity = &mut self.activity[node.index()];
             activity.ticks = activity.ticks.saturating_add(1);
         }
     }
 
     #[inline]
     fn bump_output_change(&mut self, node: NodeId) {
-        if let Some(activity) = self.activity.get_mut(node.index()) {
+        if !self.activity.is_empty() {
+            let activity = &mut self.activity[node.index()];
             activity.output_changes = activity.output_changes.saturating_add(1);
         }
     }
@@ -1378,10 +1598,10 @@ impl DirectBackend {
         if self.nodes[node_id].output_power != new_power {
             self.bump_output_change(node_id);
         }
+        self.mark_changed(node_id);
         let node = &mut self.nodes[node_id];
         let old_power = node.output_power;
 
-        node.changed = true;
         node.powered = powered;
         node.output_power = new_power;
 
@@ -1392,86 +1612,39 @@ impl DirectBackend {
         let links: &[node::ForwardLink] =
             unsafe { std::slice::from_raw_parts(links.as_ptr(), links.len()) };
         for forward_link in links {
-            self.counters.notifications += 1;
-            if matches!(
-                self.nodes[forward_link.node()].ty,
-                NodeType::TypedLut { .. } | NodeType::Adder { .. }
-            ) {
+            if self.counters_enabled {
+                self.counters.notifications += 1;
+            }
+            if self.nodes[forward_link.node()].kind_index >= 14 {
                 // Typed links encode the input slot in the ss
                 // field; the state ignores changes within a group.
                 if old_power == new_power {
                     continue;
                 }
-                if matches!(
-                    self.nodes[forward_link.node()].ty,
-                    NodeType::TypedLut { .. }
-                ) && let Some(pos) = self.jit_segments.as_ref().and_then(|compiled| {
-                    compiled
-                        .position
-                        .get(forward_link.node().index())
-                        .copied()
-                        .filter(|&pos| pos >= 0)
-                }) {
-                    self.counters.updates[node_kind_index(&NodeType::TypedLut { lut_id: 0 })] += 1;
-                    if let Some(activity) = self.activity.get_mut(forward_link.node().index()) {
-                        activity.updates = activity.updates.saturating_add(1);
-                    }
+                if self.nodes[forward_link.node()].kind_index == 14
+                    && let Some(pos) = self.jit_segments.as_ref().and_then(|compiled| {
+                        compiled
+                            .position
+                            .get(forward_link.node().index())
+                            .copied()
+                            .filter(|&pos| pos >= 0)
+                    })
+                {
+                    self.record_update(forward_link.node());
                     self.jit_eval_typed(pos as usize, forward_link.ss(), new_power);
                     continue;
                 }
-                self.counters.updates[node_kind_index(&self.nodes[forward_link.node()].ty)] += 1;
-                if let Some(activity) = self.activity.get_mut(forward_link.node().index()) {
-                    activity.updates = activity.updates.saturating_add(1);
-                }
-                update::update_node(
-                    &mut self.scheduler,
-                    &mut self.noteblock_info,
-                    &mut self.lut_states.lut1,
-                    &mut self.lut_states.lut2,
-                    &self.lut_states.typed_lut,
-                    &mut self.lut_states.typed_lut_groups,
-                    &self.lut_states.adder,
-                    &mut self.lut_states.adder_groups,
-                    &mut self.lut_states.loops,
-                    &mut self.lut_states.loop_groups,
-                    &self.lut_states.loop_readers,
-                    self.tick_gen,
-                    &mut self.nodes,
-                    forward_link.node(),
-                    Some((forward_link.ss(), new_power)),
-                );
+                self.record_update(forward_link.node());
+                self.run_update(forward_link.node(), Some((forward_link.ss(), new_power)));
                 continue;
             }
             let side = forward_link.side();
             let distance = forward_link.ss();
             let update = forward_link.node();
-
-            let update_ref = &mut self.nodes[update];
-            let inputs = if side {
-                &mut update_ref.side_inputs
-            } else {
-                &mut update_ref.default_inputs
-            };
-
             let old_power = old_power.saturating_sub(distance);
             let new_power = new_power.saturating_sub(distance);
-
             if old_power == new_power {
                 continue;
-            }
-
-            // Saturating: counts cap at u16::MAX for absurd fan-in
-            // (see compile.rs); never wrap or panic here.
-            if let Some(count) = inputs.ss_counts.get_mut(old_power as usize) {
-                *count = count.saturating_sub(1);
-            }
-            if let Some(count) = inputs.ss_counts.get_mut(new_power as usize) {
-                *count = count.saturating_add(1);
-            }
-
-            self.counters.updates[node_kind_index(&self.nodes[update].ty)] += 1;
-            if let Some(activity) = self.activity.get_mut(update.index()) {
-                activity.updates = activity.updates.saturating_add(1);
             }
             let jit_pos = self.jit_segments.as_ref().and_then(|compiled| {
                 compiled
@@ -1480,40 +1653,17 @@ impl DirectBackend {
                     .copied()
                     .filter(|&pos| pos >= 0)
             });
-            if let Some(pos) = jit_pos
-                // Comparator/torch update decisions early-return
-                // while a tick is pending, so those boundary
-                // notifications need no native call. Other kinds
-                // must run (repeater locking, lamp duplicate
-                // depower schedules, sink state).
-                && !(matches!(
-                    self.nodes[update].ty,
-                    NodeType::Comparator { .. } | NodeType::Torch
-                ) && self.nodes[update].pending_tick)
-            {
+            if !self.apply_input_change(update, side, old_power, new_power, jit_pos.is_some()) {
+                continue;
+            }
+            if let Some(pos) = jit_pos {
                 // Boundary notification into a segment: counts
                 // and counters are already maintained above; the
                 // compiled update decision runs natively.
                 self.jit_eval_update(pos as usize);
                 continue;
             }
-            update::update_node(
-                &mut self.scheduler,
-                &mut self.noteblock_info,
-                &mut self.lut_states.lut1,
-                &mut self.lut_states.lut2,
-                &self.lut_states.typed_lut,
-                &mut self.lut_states.typed_lut_groups,
-                &self.lut_states.adder,
-                &mut self.lut_states.adder_groups,
-                &mut self.lut_states.loops,
-                &mut self.lut_states.loop_groups,
-                &self.lut_states.loop_readers,
-                self.tick_gen,
-                &mut self.nodes,
-                update,
-                None,
-            );
+            self.run_update(update, None);
         }
     }
 }
@@ -1554,6 +1704,7 @@ impl JITBackend for DirectBackend {
         self.lut_states = LutStates::default();
         self.counters = RuntimeCounters::default();
         self.activity.clear();
+        self.changed_nodes.clear();
         self.profile_ticks = 0;
         self.tick_gen = 0;
         self.jit_segments = None;
@@ -1662,9 +1813,86 @@ impl JITBackend for DirectBackend {
             self.jit_sync_dirty(&mut ctx);
             queues.0.clear();
         } else {
-            queues.drain_each(|node_id, priority| {
-                self.tick_node(node_id, priority);
-            });
+            // Partition into per-priority dirty lists (stable
+            // within a priority) and scan once, instead of
+            // scanning the packed queue once per priority. Only
+            // for large queues: at real-CPU queue sizes (~14)
+            // the partition bookkeeping costs more than the
+            // extra scans; small queues use a stack partition.
+            if queues.0.len() <= 128 {
+                // Single-pass stack partition (stable within a
+                // priority), then tick in priority order.
+                let mut buckets: [std::mem::MaybeUninit<[u32; 128]>;
+                    TickScheduler::NUM_PRIORITIES] =
+                    [std::mem::MaybeUninit::uninit(); TickScheduler::NUM_PRIORITIES];
+                let mut counts = [0usize; TickScheduler::NUM_PRIORITIES];
+                for entry in queues.0.iter() {
+                    let priority = (entry & 0b11) as usize;
+                    // Safety: counts[priority] <= queue length <= 128.
+                    unsafe {
+                        buckets[priority].assume_init_mut()[counts[priority]] = *entry;
+                    }
+                    counts[priority] += 1;
+                }
+                queues.0.clear();
+                for (priority_index, priority) in
+                    TickScheduler::priorities().into_iter().enumerate()
+                {
+                    // Safety: first counts[priority_index] entries
+                    // were initialized above.
+                    let bucket = unsafe {
+                        std::slice::from_raw_parts(
+                            buckets[priority_index].as_ptr() as *const u32,
+                            counts[priority_index],
+                        )
+                    };
+                    for entry in bucket {
+                        // Safety: entries are packed from a NodeId.
+                        let node_id = unsafe { NodeId::from_index((entry >> 2) as usize) };
+                        self.tick_node(node_id, priority);
+                    }
+                }
+            } else {
+                let queue_len = queues.0.len();
+                let mut scratch = std::mem::take(&mut self.jit_scratch);
+                if scratch.len() < queue_len {
+                    scratch.resize(queue_len, 0);
+                }
+                let mut offsets = [0usize; TickScheduler::NUM_PRIORITIES];
+                for entry in queues.0.iter() {
+                    offsets[(entry & 0b11) as usize] += 1;
+                }
+                let mut starts = [0usize; TickScheduler::NUM_PRIORITIES];
+                let mut running = 0usize;
+                for (start, offset) in starts.iter_mut().zip(offsets.iter_mut()) {
+                    *start = running;
+                    let count = *offset;
+                    *offset = running;
+                    running += count;
+                }
+                for entry in queues.0.iter() {
+                    let priority = (entry & 0b11) as usize;
+                    scratch[offsets[priority]] = *entry;
+                    offsets[priority] += 1;
+                }
+                queues.0.clear();
+                for (priority_index, priority) in
+                    TickScheduler::priorities().into_iter().enumerate()
+                {
+                    let end = if priority_index + 1 < TickScheduler::NUM_PRIORITIES {
+                        starts[priority_index + 1]
+                    } else {
+                        queue_len
+                    };
+                    for index in starts[priority_index]..end {
+                        let entry = scratch[index];
+                        // Safety: entries are packed from a NodeId.
+                        let node_id = unsafe { NodeId::from_index((entry >> 2) as usize) };
+                        self.tick_node(node_id, priority);
+                    }
+                }
+                self.jit_scratch = scratch;
+            }
         }
 
         self.scheduler.end_tick(queues);
@@ -1686,23 +1914,42 @@ impl JITBackend for DirectBackend {
     }
 
     fn flush<W: World>(&mut self, world: &mut W, io_only: bool) {
-        for (i, node) in self.nodes.inner_mut().iter_mut().enumerate() {
-            if !node.changed || (io_only && !node.is_io) {
+        // Native JIT code sets `changed` directly without going
+        // through the changed list; collect those first. This
+        // scan only happens while segments are installed.
+        if self.jit_segments.is_some() {
+            for (i, node) in self.nodes.inner().iter().enumerate() {
+                if node.changed && !self.changed_nodes.contains(&(i as u32)) {
+                    self.changed_nodes.push(i as u32);
+                }
+            }
+        }
+        let changed = std::mem::take(&mut self.changed_nodes);
+        for i in changed {
+            let i = i as usize;
+            let node = &mut self.nodes.inner_mut()[i];
+            if !node.changed {
+                continue;
+            }
+            if io_only && !node.is_io {
+                // Keep it dirty for a later full flush.
+                self.changed_nodes.push(i as u32);
                 continue;
             }
             node.changed = false;
+            let (powered, output_power, locked) = (node.powered, node.output_power, node.locked);
             for (pos, block) in self.blocks.get_mut(i) {
-                if let Some(powered) = block_powered_mut(block) {
-                    *powered = node.powered
+                if let Some(p) = block_powered_mut(block) {
+                    *p = powered;
                 }
                 if let Block::IronTrapdoor { open, .. } = block {
-                    *open = node.powered;
+                    *open = powered;
                 }
                 if let Block::RedstoneWire(wire) = block {
-                    wire.power = node.output_power
-                };
+                    wire.power = output_power;
+                }
                 if let Block::Repeater(repeater) = block {
-                    repeater.locked = node.locked;
+                    repeater.locked = locked;
                 }
                 world.set_block(*pos, *block);
             }
@@ -1810,27 +2057,8 @@ unsafe extern "C" fn jit_host_notify(
             if old_power == new_power {
                 return;
             }
-            backend.counters.updates[node_kind_index(&backend.nodes[update].ty)] += 1;
-            if let Some(activity) = backend.activity.get_mut(update.index()) {
-                activity.updates = activity.updates.saturating_add(1);
-            }
-            update::update_node(
-                &mut backend.scheduler,
-                &mut backend.noteblock_info,
-                &mut backend.lut_states.lut1,
-                &mut backend.lut_states.lut2,
-                &backend.lut_states.typed_lut,
-                &mut backend.lut_states.typed_lut_groups,
-                &backend.lut_states.adder,
-                &mut backend.lut_states.adder_groups,
-                &mut backend.lut_states.loops,
-                &mut backend.lut_states.loop_groups,
-                &backend.lut_states.loop_readers,
-                backend.tick_gen,
-                &mut backend.nodes,
-                update,
-                Some((distance as u8, new_power)),
-            );
+            backend.record_update(update);
+            backend.run_update(update, Some((distance as u8, new_power)));
             return;
         }
         let old_decayed = old_power.saturating_sub(distance as u8);
@@ -1838,41 +2066,9 @@ unsafe extern "C" fn jit_host_notify(
         if old_decayed == new_decayed {
             return;
         }
-        {
-            let update_ref = &mut backend.nodes[update];
-            let inputs = if side != 0 {
-                &mut update_ref.side_inputs
-            } else {
-                &mut update_ref.default_inputs
-            };
-            if let Some(count) = inputs.ss_counts.get_mut(old_decayed as usize) {
-                *count = count.saturating_sub(1);
-            }
-            if let Some(count) = inputs.ss_counts.get_mut(new_decayed as usize) {
-                *count = count.saturating_add(1);
-            }
+        if backend.apply_input_change(update, side != 0, old_decayed, new_decayed, false) {
+            backend.run_update(update, None);
         }
-        backend.counters.updates[node_kind_index(&backend.nodes[update].ty)] += 1;
-        if let Some(activity) = backend.activity.get_mut(update.index()) {
-            activity.updates = activity.updates.saturating_add(1);
-        }
-        update::update_node(
-            &mut backend.scheduler,
-            &mut backend.noteblock_info,
-            &mut backend.lut_states.lut1,
-            &mut backend.lut_states.lut2,
-            &backend.lut_states.typed_lut,
-            &mut backend.lut_states.typed_lut_groups,
-            &backend.lut_states.adder,
-            &mut backend.lut_states.adder_groups,
-            &mut backend.lut_states.loops,
-            &mut backend.lut_states.loop_groups,
-            &backend.lut_states.loop_readers,
-            backend.tick_gen,
-            &mut backend.nodes,
-            update,
-            None,
-        );
     });
 }
 

@@ -36,6 +36,7 @@ use crate::{CompilerInput, CompilerOptions, LutLimits};
 use mchprs_blocks::blocks::ComparatorMode;
 use mchprs_world::World;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::time::{Duration, Instant};
 use tracing::trace;
 
 pub struct ConeAbstract;
@@ -49,10 +50,11 @@ impl<W: World> Pass<W> for ConeAbstract {
         _: &mut AnalysisInfos,
     ) {
         let limits = options.lut_limits.sanitized();
-        if try_abstract_cone(graph, limits) {
+        let mut budget = ConeBudget::new(limits);
+        if try_abstract_cone_budget(graph, limits, &mut budget) {
             trace!("ConeAbstract replaced a marker-delimited cone");
         }
-        let auto = try_abstract_auto_cones(graph, limits);
+        let auto = try_abstract_auto_cones_budget(graph, limits, &mut budget);
         if auto > 0 {
             trace!("ConeAbstract replaced {auto} automatic cones");
         }
@@ -64,6 +66,56 @@ impl<W: World> Pass<W> for ConeAbstract {
 
     fn driver_key(&self) -> &'static str {
         "cone-abstract"
+    }
+}
+
+/// Search budget for cone detection: a deterministic work
+/// budget (graph visits / enumeration steps) derived from
+/// `redpiler_abstract_budget_ms`, plus a wall-clock deadline
+/// as a safety net. Exhausting either only stops further
+/// folding; already-folded cones stay folded and equivalence
+/// is preserved. This bounds compile time on huge plots where
+/// detection would otherwise scan far beyond the cones it
+/// actually folds.
+struct ConeBudget {
+    deadline: Instant,
+    work: u64,
+    work_limit: u64,
+    next_deadline_check: u64,
+}
+
+impl ConeBudget {
+    fn new(limits: LutLimits) -> ConeBudget {
+        let budget_ms = limits.sanitized().abstract_budget_ms;
+        ConeBudget {
+            deadline: Instant::now() + Duration::from_millis(budget_ms),
+            work: 0,
+            // Roughly 50k graph visits per budgeted millisecond:
+            // generous for localized detection (a 165k-node plot
+            // needs a few million), tight enough to stop a
+            // pathological scan deterministically.
+            work_limit: budget_ms.saturating_mul(50_000),
+            next_deadline_check: 65_536,
+        }
+    }
+
+    /// Charge `units` of work; false when the budget is spent.
+    fn charge(&mut self, units: u64) -> bool {
+        self.work = self.work.saturating_add(units);
+        if self.work > self.work_limit {
+            return false;
+        }
+        if self.work >= self.next_deadline_check {
+            self.next_deadline_check = self.work.saturating_add(65_536);
+            if Instant::now() >= self.deadline {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn exhausted(&mut self) -> bool {
+        !self.charge(0)
     }
 }
 
@@ -108,7 +160,16 @@ fn node_delay(ty: &NodeType) -> Option<u8> {
     }
 }
 
+#[allow(dead_code)]
 pub fn try_abstract_cone(graph: &mut CompileGraph, limits: LutLimits) -> bool {
+    try_abstract_cone_budget(graph, limits, &mut ConeBudget::new(limits))
+}
+
+fn try_abstract_cone_budget(
+    graph: &mut CompileGraph,
+    limits: LutLimits,
+    budget: &mut ConeBudget,
+) -> bool {
     // Collect ports, then group outputs into components (outputs
     // whose backward-reachable interiors intersect) so unrelated
     // parts in the same plot do not block or contaminate each other.
@@ -126,12 +187,23 @@ pub fn try_abstract_cone(graph: &mut CompileGraph, limits: LutLimits) -> bool {
     if all_inputs.is_empty() || all_outputs.is_empty() {
         return false;
     }
+    // Local backward reach: only delay nodes can be cone
+    // interior, so traversal stops at input ports, constants,
+    // and non-delay nodes instead of walking the whole plot
+    // upstream of every output (the old unbounded walk was
+    // 96% of cone compile time on a real CPU).
+    let input_set: FxHashSet<NodeIdx> = all_inputs.iter().copied().collect();
     let backward_of = |graph: &CompileGraph, out: NodeIdx| -> FxHashSet<NodeIdx> {
         let mut seen: FxHashSet<NodeIdx> = FxHashSet::default();
         let mut stack = vec![out];
         while let Some(idx) = stack.pop() {
             for prev in graph.neighbors(idx, Direction::Incoming) {
-                if seen.insert(prev) {
+                if input_set.contains(&prev) {
+                    seen.insert(prev);
+                } else if node_delay(&graph[prev].ty).is_some()
+                    && graph[prev].ty != NodeType::Constant
+                    && seen.insert(prev)
+                {
                     stack.push(prev);
                 }
             }
@@ -141,7 +213,13 @@ pub fn try_abstract_cone(graph: &mut CompileGraph, limits: LutLimits) -> bool {
     let mut groups: Vec<Vec<NodeIdx>> = Vec::new();
     let mut group_reach: Vec<FxHashSet<NodeIdx>> = Vec::new();
     for out in all_outputs {
+        if budget.exhausted() {
+            break;
+        }
         let reach = backward_of(graph, out);
+        if !budget.charge(reach.len() as u64) {
+            break;
+        }
         let mut placed = false;
         for (group, group_set) in groups.iter_mut().zip(group_reach.iter_mut()) {
             if !group_set.is_disjoint(&reach) {
@@ -174,7 +252,7 @@ pub fn try_abstract_cone(graph: &mut CompileGraph, limits: LutLimits) -> bool {
         // could deliver intermediate strengths the table cannot
         // represent, and 16^5 enumeration is not worth it).
         if inputs.len() <= 2 {
-            if try_abstract_cone_ports(graph, inputs, outputs, None, None, false, limits) {
+            if try_abstract_cone_ports(graph, inputs, outputs, None, None, false, limits, budget) {
                 any = true;
             }
         } else if inputs.len() <= limits.max_inputs {
@@ -208,6 +286,7 @@ pub fn try_abstract_cone(graph: &mut CompileGraph, limits: LutLimits) -> bool {
                         Some(typed),
                         proof,
                         limits,
+                        budget,
                     )
                 {
                     any = true;
@@ -226,6 +305,7 @@ fn try_abstract_cone_ports(
     typed: Option<Vec<(NodeIdx, TypedInput)>>,
     typed_proof: bool,
     limits: LutLimits,
+    budget: &mut ConeBudget,
 ) -> bool {
     let limits = limits.sanitized();
     if outputs.is_empty() {
@@ -280,41 +360,76 @@ fn try_abstract_cone_ports(
         return false;
     }
 
-    // Interior: forward-reachable from inputs and backward-reachable
-    // to outputs, excluding the ports themselves.
-    let mut forward: FxHashSet<NodeIdx> = FxHashSet::default();
-    let mut stack: Vec<NodeIdx> = inputs.clone();
-    while let Some(idx) = stack.pop() {
-        for next in graph.neighbors(idx, Direction::Outgoing) {
-            if !input_set.contains(&next) && forward.insert(next) {
-                stack.push(next);
-            }
-        }
-    }
-    let mut backward: FxHashSet<NodeIdx> = FxHashSet::default();
-    let mut stack: Vec<NodeIdx> = outputs.clone();
-    while let Some(idx) = stack.pop() {
-        for prev in graph.neighbors(idx, Direction::Incoming) {
-            if !output_set.contains(&prev) && backward.insert(prev) {
-                stack.push(prev);
-            }
-        }
-    }
-    let reachable: FxHashSet<NodeIdx> = forward
-        .intersection(&backward)
-        .copied()
-        .filter(|idx| !output_set.contains(idx) && !input_set.contains(idx))
-        .collect();
+    // Interior, computed locally. With a predetermined
+    // interior (automatic detection) the component is already
+    // known, so only verify every node lies on an
+    // input-to-output path *inside* the component. Without
+    // one (marker cone), walk backward from the outputs
+    // through delay nodes only, stopping at inputs and
+    // constants, then keep the part reachable from the inputs.
+    // The previous forward/backward walks were unbounded and
+    // visited most of a 165k-node plot per attempt.
     let interior: FxHashSet<NodeIdx> = match predetermined_interior {
         Some(interior) => {
-            // Automatic boundary estimation must not smuggle in
-            // nodes that are not on an input-to-output path.
-            if !interior.iter().all(|idx| reachable.contains(idx)) {
+            let mut forward: FxHashSet<NodeIdx> = FxHashSet::default();
+            let mut stack: Vec<NodeIdx> = inputs.clone();
+            while let Some(idx) = stack.pop() {
+                for next in graph.neighbors(idx, Direction::Outgoing) {
+                    if interior.contains(&next) && forward.insert(next) {
+                        stack.push(next);
+                    }
+                }
+            }
+            let mut backward: FxHashSet<NodeIdx> = FxHashSet::default();
+            let mut stack: Vec<NodeIdx> = outputs.clone();
+            while let Some(idx) = stack.pop() {
+                for prev in graph.neighbors(idx, Direction::Incoming) {
+                    if interior.contains(&prev) && backward.insert(prev) {
+                        stack.push(prev);
+                    }
+                }
+            }
+            if !budget.charge((forward.len() + backward.len()) as u64) {
+                return false;
+            }
+            if !interior
+                .iter()
+                .all(|idx| forward.contains(idx) && backward.contains(idx))
+            {
                 return false;
             }
             interior
         }
-        None => reachable,
+        None => {
+            let mut backward: FxHashSet<NodeIdx> = FxHashSet::default();
+            let mut stack: Vec<NodeIdx> = outputs.clone();
+            while let Some(idx) = stack.pop() {
+                for prev in graph.neighbors(idx, Direction::Incoming) {
+                    if input_set.contains(&prev)
+                        || output_set.contains(&prev)
+                        || graph[prev].ty == NodeType::Constant
+                    {
+                        continue;
+                    }
+                    if node_delay(&graph[prev].ty).is_some() && backward.insert(prev) {
+                        stack.push(prev);
+                    }
+                }
+            }
+            let mut forward: FxHashSet<NodeIdx> = FxHashSet::default();
+            let mut stack: Vec<NodeIdx> = inputs.clone();
+            while let Some(idx) = stack.pop() {
+                for next in graph.neighbors(idx, Direction::Outgoing) {
+                    if backward.contains(&next) && forward.insert(next) {
+                        stack.push(next);
+                    }
+                }
+            }
+            if !budget.charge((forward.len() + backward.len()) as u64) {
+                return false;
+            }
+            forward
+        }
     };
     if interior.is_empty() || interior.len() <= outputs.len() {
         return false;
@@ -668,6 +783,9 @@ fn try_abstract_cone_ports(
             .flat_map(|a| (0..16u8).map(move |b| vec![a, b]))
             .collect()
     };
+    if !budget.charge((combos.len() * ordered.len().max(1)) as u64) {
+        return false;
+    }
     // Evaluate each input combination once for all output plans.
     for combo in &combos {
         evaluate(&mut values, combo);
@@ -705,6 +823,9 @@ fn try_abstract_cone_ports(
                 return false;
             }
             let total = 16usize.pow(inputs.len() as u32);
+            if !budget.charge((total * ordered.len().max(1)) as u64) {
+                return false;
+            }
             for combo_index in 0..total {
                 let mut rest = combo_index;
                 let combo: Vec<u8> = (0..inputs.len())
@@ -889,7 +1010,16 @@ fn try_abstract_cone_ports(
 /// and keep priority), and only after the same full enumeration and
 /// initial-state verification as a marked cone. Anything else is
 /// left alone. Returns the number of cones replaced.
+#[allow(dead_code)]
 pub fn try_abstract_auto_cones(graph: &mut CompileGraph, limits: LutLimits) -> usize {
+    try_abstract_auto_cones_budget(graph, limits, &mut ConeBudget::new(limits))
+}
+
+fn try_abstract_auto_cones_budget(
+    graph: &mut CompileGraph,
+    limits: LutLimits,
+    budget: &mut ConeBudget,
+) -> usize {
     // Two phases: the conservative boundary estimation first
     // (fanout nodes are separators), then a bolder phase that
     // also folds shared-operand components (fanout nodes become
@@ -905,11 +1035,16 @@ pub fn try_abstract_auto_cones(graph: &mut CompileGraph, limits: LutLimits) -> u
     // for both, and no enumeration of the steady-state function
     // can prove the transient ordering inside a loop or a
     // same-tick sample.
-    try_abstract_auto_cones_phase(graph, limits, false)
-        + try_abstract_auto_cones_phase(graph, limits, true)
+    try_abstract_auto_cones_phase(graph, limits, false, budget)
+        + try_abstract_auto_cones_phase(graph, limits, true, budget)
 }
 
-fn try_abstract_auto_cones_phase(graph: &mut CompileGraph, limits: LutLimits, bold: bool) -> usize {
+fn try_abstract_auto_cones_phase(
+    graph: &mut CompileGraph,
+    limits: LutLimits,
+    bold: bool,
+    budget: &mut ConeBudget,
+) -> usize {
     let limits = limits.sanitized();
     fn candidate(graph: &CompileGraph, idx: NodeIdx, bold: bool) -> bool {
         let node = &graph[idx];
@@ -922,17 +1057,27 @@ fn try_abstract_auto_cones_phase(graph: &mut CompileGraph, limits: LutLimits, bo
         if bold {
             return true;
         }
-        // Fanout to several distinct targets: separator (see above).
-        let mut targets: Vec<NodeIdx> = graph.neighbors(idx, Direction::Outgoing).collect();
-        targets.sort_by_key(|target| target.index());
-        targets.dedup();
-        targets.len() <= 1
+        // Fanout to several distinct targets: separator (see
+        // above). Count distinct targets up to two without
+        // allocating (this runs over every node per sweep).
+        let mut first: Option<NodeIdx> = None;
+        for target in graph.neighbors(idx, Direction::Outgoing) {
+            match first {
+                None => first = Some(target),
+                Some(existing) if existing != target => return false,
+                _ => {}
+            }
+        }
+        true
     }
 
     let mut replaced = 0;
     // Each replacement removes at least two more nodes than it
     // adds, so this terminates; the bound is only a safety net.
     for _ in 0..graph.node_bound().max(1) {
+        if !budget.charge((graph.node_count() + graph.edge_count()) as u64) {
+            break;
+        }
         let candidates: FxHashSet<NodeIdx> = graph
             .node_indices()
             .filter(|idx| candidate(graph, *idx, bold))
@@ -1054,6 +1199,24 @@ fn try_abstract_auto_cones_phase(graph: &mut CompileGraph, limits: LutLimits, bo
             }
             inputs.sort_by_key(|idx| idx.index());
             outputs.sort_by_key(|idx| idx.index());
+            // Cheap rejections before the feedback walk: pending
+            // interior, no inputs, unprofitable, or no attempt
+            // shape the limits allow.
+            if inputs.is_empty()
+                || component.iter().any(|idx| graph[*idx].state.pending_tick)
+                || !limits.profitable(
+                    component.len() as u64 * 20,
+                    outputs.len() as u64 * (27 + inputs.len().saturating_sub(1) as u64 * 5),
+                )
+                || (inputs.len() > 2
+                    && !(inputs.len() <= limits.max_inputs
+                        && (1usize << inputs.len()) <= limits.max_entries))
+            {
+                continue;
+            }
+            if !budget.charge(component.len() as u64) {
+                break;
+            }
             // Never fold a segment of a feedback loop: if an output
             // can reach a boundary input or the interior again, the
             // sampled replacement's transient behavior inside the
@@ -1071,9 +1234,19 @@ fn try_abstract_auto_cones_phase(graph: &mut CompileGraph, limits: LutLimits, bo
                         feedback = true;
                         break;
                     }
+                    // Visit cap: an output reaching more than
+                    // 4096 downstream nodes is rejected
+                    // conservatively instead of walking the plot.
+                    if seen.len() > 4096 {
+                        feedback = true;
+                        break;
+                    }
                     if seen.insert(idx) {
                         stack.extend(graph.neighbors(idx, Direction::Outgoing));
                     }
+                }
+                if !budget.charge(seen.len() as u64) {
+                    break;
                 }
                 if feedback {
                     continue;
@@ -1149,6 +1322,7 @@ fn try_abstract_auto_cones_phase(graph: &mut CompileGraph, limits: LutLimits, bo
                     typed,
                     proof,
                     limits,
+                    budget,
                 ) {
                     folded_this_sweep += 1;
                     break;

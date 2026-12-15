@@ -2221,6 +2221,23 @@ pub struct Node {
     pub output_power: u8,
     pub changed: bool,
     pub pending_tick: bool,
+    /// Cached maxima of the input count buckets. Maintained by
+    /// the interpreter notification path so a notification that
+    /// cannot change the effective input can skip evaluation
+    /// without scanning all 16 buckets. Native JIT code does
+    /// not maintain these; the host refreshes them from the
+    /// buckets before trusting them while segments are installed.
+    pub default_input_power: u8,
+    pub side_input_power: u8,
+    /// Measurement kind index (see `node_kind_index`), cached
+    /// so the notification path does not match on the type.
+    pub kind_index: u8,
+    /// Evaluation-skip class for notifications (see
+    /// `DirectBackend::apply_input_change`): 0 always evaluate,
+    /// 1 torch, 2 repeater, 3 comparator, 4 lamp, 5 bool sink
+    /// (trapdoor/noteblock), 6 exact default (wire/lut1),
+    /// 7 exact both (lut2).
+    pub skip_class: u8,
 }
 
 /// Shared state of one loop-memory ring: the slot tape, its per-element

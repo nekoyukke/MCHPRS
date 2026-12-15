@@ -283,6 +283,7 @@ redpiler_auto_cone_min_nodes = 4    # 自動検出の最小内部ノード数
 redpiler_auto_cone_max_nodes = 1024 # 自動検出の最大内部ノード数
 redpiler_auto_cone_max_outputs = 32 # 自動検出の最大出力数（1〜64）
 redpiler_profit_min_saving_per_mille = 100 # 予測削減の下限‰（負値でゲート無効、900超は900）
+redpiler_abstract_budget_ms = 1000   # 抽象化探索の予算ms（安全網、10〜60000に丸め）
 redpiler_adder_max_combinations = 131072   # 加算器全列挙上限（16〜1048576）
 ```
 

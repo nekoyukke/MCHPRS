@@ -5,7 +5,9 @@ impl DirectBackend {
     // Benchmarks show that `tick_node` getting inlined into `tick` causes worse perf.
     #[inline(never)]
     pub fn tick_node(&mut self, node_id: NodeId, priority: mchprs_world::TickPriority) {
-        self.counters.tick_nodes[node_kind_index(&self.nodes[node_id].ty)] += 1;
+        if self.counters_enabled {
+            self.counters.tick_nodes[self.nodes[node_id].kind_index as usize] += 1;
+        }
         self.bump_tick(node_id);
         let node = &mut self.nodes[node_id];
         node.pending_tick = false;

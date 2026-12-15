@@ -117,6 +117,7 @@ gen_config! {
     redpiler_auto_cone_max_outputs: i64 = 32,
     redpiler_profit_min_saving_per_mille: i64 = 100,
     redpiler_adder_max_combinations: i64 = 131072,
+    redpiler_abstract_budget_ms: i64 = 1000,
     redpiler_profiling_enabled: bool = false,
     redpiler_profiling_hot_rate_per_1000: i64 = 500,
     redpiler_profiling_cold_rate_per_1000: i64 = 10,

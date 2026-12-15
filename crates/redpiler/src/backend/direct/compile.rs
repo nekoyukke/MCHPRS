@@ -316,6 +316,24 @@ fn compile_node(
         }
     };
 
+    let (kind_index, skip_class) = match &ty {
+        NodeType::Repeater { .. } => (0, 2),
+        NodeType::Torch => (1, 1),
+        NodeType::Comparator { .. } => (2, 3),
+        NodeType::Lamp => (3, 4),
+        NodeType::Button => (4, 0),
+        NodeType::Lever => (5, 0),
+        NodeType::PressurePlate => (6, 0),
+        NodeType::Trapdoor => (7, 5),
+        NodeType::Wire => (8, 6),
+        NodeType::Constant => (9, 0),
+        NodeType::NoteBlock { .. } => (10, 5),
+        NodeType::AnalogLut1 { .. } => (11, 6),
+        NodeType::AnalogLut2 { .. } => (12, 7),
+        NodeType::LoopMemory { .. } => (13, 0),
+        NodeType::TypedLut { .. } => (14, 0),
+        NodeType::Adder { .. } => (15, 0),
+    };
     Node {
         ty,
         default_inputs,
@@ -326,6 +344,10 @@ fn compile_node(
         locked: node.state.repeater_locked,
         pending_tick: false,
         changed: false,
+        default_input_power,
+        side_input_power,
+        kind_index,
+        skip_class,
         is_io: node.is_input || node.is_output,
     }
 }
@@ -348,7 +370,10 @@ pub fn compile(
     backend.jit_pending = None;
     backend.jit_phase = 0;
     backend.jit_ticks = 0;
+    backend.counters_enabled = backend.profiling.enabled || backend.jit_config.enabled;
+    backend.scheduler.counters_enabled = backend.counters_enabled;
     backend.reset_counters();
+    backend.changed_nodes.clear();
     // Create a mapping from compile to backend node indices
     let mut nodes_map = FxHashMap::with_capacity_and_hasher(graph.node_count(), Default::default());
     for node in graph.node_indices() {

@@ -84,6 +84,13 @@ pub struct LutLimits {
     /// this bounds compile time, not table size (the adder node
     /// stores no table).
     pub adder_max_combinations: usize,
+    /// Abstraction search budget in milliseconds (default 1000).
+    /// A deterministic work budget derived from this value plus
+    /// a wall-clock deadline bound cone detection on huge
+    /// plots; exhausting either only stops further folding, so
+    /// equivalence is preserved. Server-configurable as
+    /// `redpiler_abstract_budget_ms`; not a player flag.
+    pub abstract_budget_ms: u64,
 }
 
 impl Default for LutLimits {
@@ -96,6 +103,7 @@ impl Default for LutLimits {
             auto_cone_max_outputs: 32,
             profit_min_saving_per_mille: 100,
             adder_max_combinations: 131_072,
+            abstract_budget_ms: 1000,
         }
     }
 }
@@ -128,6 +136,11 @@ impl LutLimits {
                 self.profit_min_saving_per_mille.min(900)
             },
             adder_max_combinations: self.adder_max_combinations.clamp(16, 1_048_576),
+            abstract_budget_ms: if self.abstract_budget_ms == 0 {
+                1000
+            } else {
+                self.abstract_budget_ms.clamp(10, 60_000)
+            },
         }
     }
 
@@ -154,6 +167,7 @@ impl LutLimits {
         auto_cone_max_outputs: i64,
         profit_min_saving_per_mille: i64,
         adder_max_combinations: i64,
+        abstract_budget_ms: i64,
     ) -> LutLimits {
         LutLimits {
             max_entries: max_entries.max(0) as usize,
@@ -167,6 +181,7 @@ impl LutLimits {
                 profit_min_saving_per_mille as usize
             },
             adder_max_combinations: adder_max_combinations.max(0) as usize,
+            abstract_budget_ms: abstract_budget_ms.max(0) as u64,
         }
         .sanitized()
     }
@@ -743,7 +758,7 @@ mod tests {
         assert!(CompilerOptions::parse("--relaxed").relaxed);
         assert!(!CompilerOptions::parse("-o").relaxed);
         // LutLimits clamping: 0 and huge config values are safe.
-        let limits = LutLimits::from_config_values(0, 0, 0, 0, 0, -5, 0);
+        let limits = LutLimits::from_config_values(0, 0, 0, 0, 0, -5, 0, 0);
         assert_eq!(limits.max_entries, 16);
         assert_eq!(limits.max_inputs, 2);
         assert_eq!(limits.auto_cone_min_nodes, 2);
@@ -756,6 +771,7 @@ mod tests {
             i64::MAX,
             i64::MAX,
             i64::MAX,
+            i64::MAX,
         );
         assert_eq!(limits.max_entries, 4096);
         assert_eq!(limits.max_inputs, 8);
@@ -764,6 +780,7 @@ mod tests {
         assert_eq!(limits.auto_cone_max_outputs, 64);
         assert_eq!(limits.profit_min_saving_per_mille, 900);
         assert_eq!(limits.adder_max_combinations, 1_048_576);
+        assert_eq!(limits.abstract_budget_ms, 60_000);
         assert_eq!(LutLimits::default().max_entries, 256);
         assert_eq!(LutLimits::default().max_inputs, 8);
         // Profitability gate: default requires an estimated 10%
