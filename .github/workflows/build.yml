@@ -79,6 +79,11 @@ jobs:
 
   build-macos-universal:
     needs: build
+    # Run even if one matrix target failed/was cancelled (the
+    # macOS x86_64 job has been cancelled on the fork, which
+    # previously skipped publish entirely); if its artifact is
+    # missing this job fails and publish still ships the rest.
+    if: ${{ !cancelled() }}
     runs-on: macos-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -115,7 +120,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    if: github.event_name == 'push'
+    # Publish whatever targets succeeded instead of requiring
+    # every matrix job (see build-macos-universal note).
+    if: ${{ always() && github.event_name == 'push' && !cancelled() }}
     steps:
       - uses: actions/checkout@v3
       - uses: actions/download-artifact@v4
@@ -127,6 +134,7 @@ jobs:
           mkdir -p dist
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/ \;
           ls -l dist
+          test -n "$(ls -A dist)"
 
       - name: Create preview release
         env:
@@ -137,7 +145,7 @@ jobs:
             --prerelease \
             --title "${GITHUB_REPOSITORY} Preview Build" \
             --notes "🚧 **This is a preview build of the latest commit.**" \
-            dist/*.tar.gz dist/*.zip
+            dist/*
 
       - name: Create release
         if: startsWith(github.ref, 'refs/tags/')
@@ -148,4 +156,4 @@ jobs:
           gh release create "$tag" \
             --title "${GITHUB_REPOSITORY} ${tag#v}" \
             --generate-notes \
-            dist/*.tar.gz dist/*.zip
+            dist/*
