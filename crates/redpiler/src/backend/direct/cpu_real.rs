@@ -1913,7 +1913,7 @@ mod cpu_tests {
             let stats = built.backend.stats();
             let counters = built.backend.counters();
             let (push, pop) = built.backend.scheduler_counters();
-            let kinds = |counts: &[u64; 15]| {
+            let kinds = |counts: &[u64; 16]| {
                 super::NODE_KIND_NAMES
                     .iter()
                     .zip(counts.iter())

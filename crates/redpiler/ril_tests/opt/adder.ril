@@ -1,0 +1,42 @@
+test_args "--passes=adder-abstract"
+
+# Marker-delimited 1-bit adder: sum/cout interior folds into
+# formula adder nodes (shared group, inputs on the bit-0 node).
+circuit @adder1_input {
+  %a = lever true
+  %b = lever false
+  %cin = lever false
+  %ab = comparator subtract, none, false, 15, [%a:0], [%b:0]
+  %ba = comparator subtract, none, false, 0, [%b:0], [%a:0]
+  %x = comparator compare, none, false, 15, [%ab:0, %ba:0], []
+  %xc = comparator subtract, none, false, 15, [%x:0], [%cin:0]
+  %cx = comparator subtract, none, false, 0, [%cin:0], [%x:0]
+  %sum = comparator compare, none, false, 15, [%xc:0, %cx:0], []
+  %notb = torch true, [%b:0]
+  %g = comparator subtract, none, false, 0, [%a:0], [%notb:0]
+  %notcin = torch true, [%cin:0]
+  %p = comparator subtract, none, false, 0, [%x:0], [%notcin:0]
+  %cout = comparator compare, none, false, 0, [%g:0, %p:0], []
+  %sumlamp = lamp true, [%sum:0]
+  %coutlamp = lamp false, [%cout:0]
+  port "a" "in" "alu_a0" "Bool" "Bool := [0] | [1:15]" "unknown"
+  port "b" "in" "alu_b0" "Bool" "Bool := [0] | [1:15]" "unknown"
+  port "cin" "in" "alu_cin" "Bool" "Bool := [0] | [1:15]" "unknown"
+  port "sumlamp" "out" "alu_sum0" "Bool" "Bool := [0] | [1:15]" "unknown"
+  port "coutlamp" "out" "alu_cout" "Bool" "Bool := [0] | [1:15]" "unknown"
+}
+
+test(@adder1_input) circuit @adder1 {
+  %a = lever true
+  %b = lever false
+  %cin = lever false
+  %sumlamp = lamp true, [%16:0]
+  %coutlamp = lamp false, [%17:0]
+  %16 = adder 15, 1, 0, 0, 14, [4, 4, 2], [%a:0, %b:0, %cin:0]
+  %17 = adder 0, 1, 0, 1, 14, [4, 4, 3], []
+  port "a" "in" "alu_a0" "Bool" "Bool := [0] | [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]" "unknown"
+  port "b" "in" "alu_b0" "Bool" "Bool := [0] | [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]" "unknown"
+  port "cin" "in" "alu_cin" "Bool" "Bool := [0] | [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]" "unknown"
+  port "sumlamp" "out" "alu_sum0" "Bool" "Bool := [0] | [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]" "verified"
+  port "coutlamp" "out" "alu_cout" "Bool" "Bool := [0] | [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]" "verified"
+}

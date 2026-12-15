@@ -1,3 +1,4 @@
+pub mod adder;
 pub mod analog_lut;
 pub mod clamp_weights;
 pub mod coalesce;

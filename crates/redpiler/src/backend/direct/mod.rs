@@ -270,10 +270,11 @@ pub(crate) fn node_kind_index(ty: &NodeType) -> usize {
         NodeType::AnalogLut2 { .. } => 12,
         NodeType::LoopMemory { .. } => 13,
         NodeType::TypedLut { .. } => 14,
+        NodeType::Adder { .. } => 15,
     }
 }
 
-pub(crate) const NODE_KIND_NAMES: [&str; 15] = [
+pub(crate) const NODE_KIND_NAMES: [&str; 16] = [
     "repeater",
     "torch",
     "comparator",
@@ -289,6 +290,7 @@ pub(crate) const NODE_KIND_NAMES: [&str; 15] = [
     "analog_lut2",
     "loop_memory",
     "typed_lut",
+    "adder",
 ];
 
 /// Always-on runtime measurement counters: one array increment
@@ -301,8 +303,8 @@ pub(crate) const NODE_KIND_NAMES: [&str; 15] = [
 /// `DirectBackend::counters`; reset at compile and reset.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RuntimeCounters {
-    pub tick_nodes: [u64; 15],
-    pub updates: [u64; 15],
+    pub tick_nodes: [u64; 16],
+    pub updates: [u64; 16],
     pub notifications: u64,
 }
 
@@ -323,7 +325,7 @@ impl RuntimeCounters {
 /// configurations and judging cache fit, not exact accounting.
 #[derive(Debug, Default, Clone)]
 pub struct BackendStats {
-    pub nodes_by_kind: [usize; 15],
+    pub nodes_by_kind: [usize; 16],
     pub nodes: usize,
     pub links: usize,
     pub node_bytes: usize,
@@ -513,8 +515,9 @@ impl DirectBackend {
                     .sampled_jit()
                     .map(|(_, snapshot)| (snapshot, Vec::new(), 0)),
                 _ => {
+                    let output = self.lut_states.typed_lut[lut_id as usize];
                     let (_, _, _, snapshot, groups, index) =
-                        self.lut_states.typed_lut[lut_id as usize].typed_jit();
+                        self.lut_states.typed_lut_groups[output.group].typed_jit(output.pos);
                     Some((snapshot, groups, index))
                 }
             };
@@ -621,7 +624,9 @@ impl DirectBackend {
             NodeType::AnalogLut1 { lut_id } => self.lut_states.lut1[lut_id as usize].is_sampled(),
             NodeType::AnalogLut2 { lut_id } => self.lut_states.lut2[lut_id as usize].is_sampled(),
             NodeType::TypedLut { lut_id } => {
-                self.lut_states.typed_lut[lut_id as usize].inputs_len() <= 16
+                let output = self.lut_states.typed_lut[lut_id as usize];
+                let group = &self.lut_states.typed_lut_groups[output.group];
+                group.outputs_len() == 1 && group.inputs_len() <= 16
             }
             // Native schedule slots are indexed by delay and
             // capped at the scheduler horizon.
@@ -674,8 +679,9 @@ impl DirectBackend {
                 }
             }
             NodeType::TypedLut { lut_id } => {
+                let output = self.lut_states.typed_lut[lut_id as usize];
                 let (table, group_of, strides, snapshot, _, _) =
-                    self.lut_states.typed_lut[lut_id as usize].typed_jit();
+                    self.lut_states.typed_lut_groups[output.group].typed_jit(output.pos);
                 jit::JitKind::TypedSampled {
                     lut_id,
                     table,
@@ -1230,7 +1236,7 @@ impl DirectBackend {
         let total_events: u64 = events.iter().sum();
         let mut hot = 0usize;
         let mut cold = 0usize;
-        let mut cold_by_kind = [0usize; 15];
+        let mut cold_by_kind = [0usize; 16];
         for (i, node) in self.nodes.inner().iter().enumerate() {
             match self.classify(events[i]) {
                 Heat::Hot => hot += 1,
@@ -1331,7 +1337,7 @@ impl DirectBackend {
             node_size: std::mem::size_of::<Node>(),
             lut1_state_size: std::mem::size_of::<LutState>(),
             lut2_state_size: std::mem::size_of::<Lut2State>(),
-            typed_lut_state_size: std::mem::size_of::<node::TypedLutState>(),
+            typed_lut_state_size: std::mem::size_of::<node::TypedLutGroupState>(),
             ..Default::default()
         };
         for node in self.nodes.inner() {
@@ -1389,14 +1395,17 @@ impl DirectBackend {
             self.counters.notifications += 1;
             if matches!(
                 self.nodes[forward_link.node()].ty,
-                NodeType::TypedLut { .. }
+                NodeType::TypedLut { .. } | NodeType::Adder { .. }
             ) {
                 // Typed links encode the input slot in the ss
                 // field; the state ignores changes within a group.
                 if old_power == new_power {
                     continue;
                 }
-                if let Some(pos) = self.jit_segments.as_ref().and_then(|compiled| {
+                if matches!(
+                    self.nodes[forward_link.node()].ty,
+                    NodeType::TypedLut { .. }
+                ) && let Some(pos) = self.jit_segments.as_ref().and_then(|compiled| {
                     compiled
                         .position
                         .get(forward_link.node().index())
@@ -1410,7 +1419,7 @@ impl DirectBackend {
                     self.jit_eval_typed(pos as usize, forward_link.ss(), new_power);
                     continue;
                 }
-                self.counters.updates[node_kind_index(&NodeType::TypedLut { lut_id: 0 })] += 1;
+                self.counters.updates[node_kind_index(&self.nodes[forward_link.node()].ty)] += 1;
                 if let Some(activity) = self.activity.get_mut(forward_link.node().index()) {
                     activity.updates = activity.updates.saturating_add(1);
                 }
@@ -1419,7 +1428,10 @@ impl DirectBackend {
                     &mut self.noteblock_info,
                     &mut self.lut_states.lut1,
                     &mut self.lut_states.lut2,
-                    &mut self.lut_states.typed_lut,
+                    &self.lut_states.typed_lut,
+                    &mut self.lut_states.typed_lut_groups,
+                    &self.lut_states.adder,
+                    &mut self.lut_states.adder_groups,
                     &mut self.lut_states.loops,
                     &mut self.lut_states.loop_groups,
                     &self.lut_states.loop_readers,
@@ -1490,7 +1502,10 @@ impl DirectBackend {
                 &mut self.noteblock_info,
                 &mut self.lut_states.lut1,
                 &mut self.lut_states.lut2,
-                &mut self.lut_states.typed_lut,
+                &self.lut_states.typed_lut,
+                &mut self.lut_states.typed_lut_groups,
+                &self.lut_states.adder,
+                &mut self.lut_states.adder_groups,
                 &mut self.lut_states.loops,
                 &mut self.lut_states.loop_groups,
                 &self.lut_states.loop_readers,
@@ -1788,11 +1803,14 @@ unsafe extern "C" fn jit_host_notify(
         // Safety: link targets are backend node indices.
         let update = unsafe { NodeId::from_index(to as usize) };
         let (old_power, new_power) = (old_power as u8, new_power as u8);
-        if matches!(backend.nodes[update].ty, NodeType::TypedLut { .. }) {
+        if matches!(
+            backend.nodes[update].ty,
+            NodeType::TypedLut { .. } | NodeType::Adder { .. }
+        ) {
             if old_power == new_power {
                 return;
             }
-            backend.counters.updates[node_kind_index(&NodeType::TypedLut { lut_id: 0 })] += 1;
+            backend.counters.updates[node_kind_index(&backend.nodes[update].ty)] += 1;
             if let Some(activity) = backend.activity.get_mut(update.index()) {
                 activity.updates = activity.updates.saturating_add(1);
             }
@@ -1801,7 +1819,10 @@ unsafe extern "C" fn jit_host_notify(
                 &mut backend.noteblock_info,
                 &mut backend.lut_states.lut1,
                 &mut backend.lut_states.lut2,
-                &mut backend.lut_states.typed_lut,
+                &backend.lut_states.typed_lut,
+                &mut backend.lut_states.typed_lut_groups,
+                &backend.lut_states.adder,
+                &mut backend.lut_states.adder_groups,
                 &mut backend.lut_states.loops,
                 &mut backend.lut_states.loop_groups,
                 &backend.lut_states.loop_readers,
@@ -1840,7 +1861,10 @@ unsafe extern "C" fn jit_host_notify(
             &mut backend.noteblock_info,
             &mut backend.lut_states.lut1,
             &mut backend.lut_states.lut2,
-            &mut backend.lut_states.typed_lut,
+            &backend.lut_states.typed_lut,
+            &mut backend.lut_states.typed_lut_groups,
+            &backend.lut_states.adder,
+            &mut backend.lut_states.adder_groups,
             &mut backend.lut_states.loops,
             &mut backend.lut_states.loop_groups,
             &backend.lut_states.loop_readers,
@@ -1963,6 +1987,7 @@ impl fmt::Display for DirectBackend {
                 NodeType::AnalogLut2 { lut_id } => format!("AnalogLut2({})", lut_id),
                 NodeType::LoopMemory { loop_id } => format!("LoopMemory({})", loop_id),
                 NodeType::TypedLut { lut_id } => format!("TypedLut({})", lut_id),
+                NodeType::Adder { adder_id } => format!("Adder({})", adder_id),
             };
             let pos = if !self.blocks.get(id).is_empty() {
                 let mut string = String::new();
@@ -2679,17 +2704,24 @@ mod tests {
         // delay does not; group state is per-instance.
         let xor_table: Box<[u8]> = Box::new([0, 15, 15, 0]);
         let bool_inputs: Box<[TypedInput]> = Box::new([TypedInput::bool(), TypedInput::bool()]);
-        for _ in 0..2 {
-            states.push_typed_lut(xor_table.clone(), bool_inputs.clone(), 1, &[0, 0], 0);
+        for i in 0..2 {
+            states.push_typed_lut(
+                xor_table.clone(),
+                bool_inputs.clone(),
+                1,
+                0,
+                Some(&[0, 0]),
+                0,
+                i,
+            );
         }
-        states.push_typed_lut(xor_table, bool_inputs, 2, &[0, 0], 0);
-        assert!(states.typed_lut[0].shares_def_with(&states.typed_lut[1]));
-        assert!(!states.typed_lut[0].shares_def_with(&states.typed_lut[2]));
-        let (first, rest) = states.typed_lut.split_at_mut(1);
-        first[0].update(0, 15, 0);
-        let (output, _) = first[0].tick(1);
+        states.push_typed_lut(xor_table, bool_inputs, 2, 0, Some(&[0, 0]), 0, 2);
+        assert!(states.typed_lut_groups[0].shares_def_with(&states.typed_lut_groups[1]));
+        assert!(!states.typed_lut_groups[0].shares_def_with(&states.typed_lut_groups[2]));
+        states.typed_lut_groups[0].update(0, 15, 0);
+        let (output, _) = states.typed_lut_groups[0].tick_pos(0, 1);
         assert_eq!(output, 15);
-        assert_eq!(rest[0].function_output(), 0);
+        assert_eq!(states.typed_lut_groups[1].function_output(0), 0);
 
         let stats = states.def_stats();
         assert_eq!(stats.lut1_instances, 6);

@@ -147,10 +147,12 @@ impl<W: World> Pass<W> for SSSetAnalysis {
                     // entries (correlations between inputs are not
                     // tracked, as elsewhere in this analysis).
                     let mut possible_groups = [[false; 16]; 8];
+                    let mut seen_slots = [false; 8];
                     for edge in graph.edges(node_idx, Direction::Incoming) {
                         if let Some(slot) = edge.weight().slot {
                             let slot = slot.min(7) as usize;
                             if slot < inputs.len() {
+                                seen_slots[slot] = true;
                                 let set = sets[edge.source().index()].unwrap();
                                 for strength in 0..16u8 {
                                     if set.contains(strength) {
@@ -159,6 +161,19 @@ impl<W: World> Pass<W> for SSSetAnalysis {
                                             true;
                                     }
                                 }
+                            }
+                        }
+                    }
+                    // Grouped outputs other than the first carry
+                    // no input links (shared boundary state):
+                    // unseen slots can be any group.
+                    for (slot, input) in inputs.iter().enumerate() {
+                        if !seen_slots[slot] {
+                            for possible in possible_groups[slot]
+                                .iter_mut()
+                                .take(input.groups.max(1) as usize)
+                            {
+                                *possible = true;
                             }
                         }
                     }
@@ -310,6 +325,7 @@ fn evaluate(ty: &NodeType, state: &NodeState, default_input: SSSet, side_input: 
             }
             SSSet(bits)
         }
+        NodeType::Adder { .. } => SSSet::BINARY,
         NodeType::TypedLut { table, .. } => {
             // Fallback only; the pass handles TypedLut per-slot above.
             let mut bits = 0u16;

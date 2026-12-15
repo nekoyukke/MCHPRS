@@ -10,7 +10,10 @@ pub(super) fn update_node(
     noteblock_info: &mut [NoteBlockInfo],
     lut_states: &mut [LutState],
     lut2_states: &mut [Lut2State],
-    typed_lut_states: &mut [super::node::TypedLutState],
+    typed_lut_outputs: &[super::node::TypedLutOutput],
+    typed_lut_groups: &mut [super::node::TypedLutGroupState],
+    adder_outputs: &[super::node::AdderOutput],
+    adder_groups: &mut [super::node::AdderGroupState],
     lut_loop_states: &mut [super::node::LoopState],
     loop_groups: &mut [super::node::LoopGroupState],
     loop_readers: &[Vec<usize>],
@@ -130,9 +133,21 @@ pub(super) fn update_node(
         }
         NodeType::TypedLut { lut_id } => {
             if let Some((slot, value)) = typed_input {
-                for (delay, priority) in
-                    typed_lut_states[lut_id as usize].update(slot, value, tick_gen)
-                {
+                let group = typed_lut_outputs[lut_id as usize].group;
+                let schedules = typed_lut_groups[group].update(slot, value, tick_gen);
+                for (pos, pos_schedules) in schedules {
+                    let output_id = nodes.get(typed_lut_groups[group].node_indices[pos]);
+                    for (delay, priority) in pos_schedules {
+                        let output_node = &mut nodes[output_id];
+                        schedule_tick(scheduler, output_id, output_node, delay, priority);
+                    }
+                }
+            }
+        }
+        NodeType::Adder { adder_id } => {
+            if let Some((slot, value)) = typed_input {
+                let group = adder_outputs[adder_id as usize].group;
+                for (delay, priority) in adder_groups[group].update(slot, value, tick_gen) {
                     schedule_tick(scheduler, node_id, node, delay, priority);
                 }
             }
@@ -205,13 +220,15 @@ pub(super) fn update_node(
                 // at the tick, so a fallen pulse always retracts.
                 let powered = loop_groups[group_index].value_at(write_offset, tick_gen) > 0;
                 if !pulse_extends || powered {
-                    loop_groups[group_index].retract_write(
+                    let changed = loop_groups[group_index].retract_write(
                         loop_id as usize,
                         write_offset,
                         tick_gen,
                     );
                     lut_loop_states[loop_id as usize].clear_write_input(tick_gen);
-                    wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
+                    if changed {
+                        wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
+                    }
                 }
             }
             let active = input_power > 0 || analog;
@@ -225,8 +242,20 @@ pub(super) fn update_node(
             // new output. Pending/mismatch status is derived from
             // the tape and every write port's current input.
             let old_input = lut_loop_states[loop_id as usize].current_input();
-            let latched_pending = lut_loop_states[loop_id as usize].element_pending_at(tick_gen);
-            let (predecessor_first, derived_pending, schedules_element) = {
+            // The correction and its pending bookkeeping only
+            // exist for comparator rings (Normal priority);
+            // repeater/torch rings tick at Higher/High where the
+            // synchronous base already matches, so deriving
+            // pending status there was pure per-update cost.
+            let comparator_ring = lut_loop_states[loop_id as usize].comparator;
+            let latched_pending = if comparator_ring {
+                lut_loop_states[loop_id as usize].element_pending_at(tick_gen)
+            } else {
+                None
+            };
+            let (predecessor_first, derived_pending, schedules_element) = if !comparator_ring {
+                (false, false, false)
+            } else {
                 let group = &loop_groups[group_index];
                 let period = group.period();
                 let expected_at = |pos: usize, this_input: u8, held: bool| -> u8 {
@@ -326,15 +355,16 @@ pub(super) fn update_node(
             }
             lut_loop_states[loop_id as usize].set_current_input(input_power);
             if active && lut_loop_states[loop_id as usize].note_write_input(tick_gen, input_power) {
-                loop_groups[group_index].write(
+                if loop_groups[group_index].write(
                     loop_id as usize,
                     write_offset,
                     tick_gen,
                     write_mode,
                     input_power,
                     predecessor_first,
-                );
-                wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
+                ) {
+                    wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
+                }
                 // Wake the write port next tick: if the input is
                 // still held, it must write the next cell too.
                 let node = &mut nodes[node_id];
@@ -351,15 +381,16 @@ pub(super) fn update_node(
                 // base does not reproduce. Record a zero write
                 // carrying only the predecessor-first base
                 // correction.
-                loop_groups[group_index].write(
+                if loop_groups[group_index].write(
                     loop_id as usize,
                     write_offset,
                     tick_gen,
                     write_mode,
                     input_power,
                     predecessor_first,
-                );
-                wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
+                ) {
+                    wake_readers(lut_loop_states, loop_groups, nodes, scheduler);
+                }
             }
         }
         _ => {} // unreachable!("Node {:?} should not be updated!", node.ty),

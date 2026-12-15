@@ -50,7 +50,10 @@ fn block_powered_mut(block: &mut Block) -> Option<&mut bool> {
 pub struct LutLimits {
     /// Maximum table entries for one LUT (default 256).
     pub max_entries: usize,
-    /// Maximum inputs for a typed (partition) LUT (default 6).
+    /// Maximum inputs for a typed (partition) LUT (default 8:
+    /// 8 Bool inputs are 256 entries, the same table size as a
+    /// 2-input analog LUT, and address decoders / ROMs need the
+    /// full byte; the entry cap still bounds the table).
     pub max_inputs: usize,
     /// Automatic cone detection: minimum interior nodes (default 4;
     /// smaller cones do not pay off the sampled-LUT fixed cost).
@@ -58,15 +61,41 @@ pub struct LutLimits {
     /// Automatic cone detection: maximum interior nodes (default
     /// 1024; bounds enumeration compile cost).
     pub auto_cone_max_nodes: usize,
+    /// Automatic cone detection: maximum outputs (default 32, so a
+    /// 5-bit address decoder's 32 one-hot lines can fold; the
+    /// profitability gate still decides whether it should).
+    pub auto_cone_max_outputs: usize,
+    /// Profitability gate: an unmarked fold (analog layer,
+    /// automatic cone, loop ring) only happens when the estimated
+    /// event cost after folding is at most
+    /// `(1000 - profit_min_saving_per_mille) / 1000` of the
+    /// estimated cost before. Folding replaces many cheap node
+    /// events with fewer, more expensive abstraction events; when
+    /// the event count barely drops (many taps, a quiet ring, a
+    /// cone with almost as many outputs as interior nodes) the
+    /// fold loses and is skipped. Marker-delimited folds are the
+    /// user's explicit boundary choice and bypass the gate.
+    /// Default 100 (require an estimated 10% saving); 0 folds
+    /// whenever the estimate does not get worse.
+    pub profit_min_saving_per_mille: usize,
+    /// Marker-delimited adder folding: maximum input combinations
+    /// enumerated for verification (default 131072 = 2^17, an
+    /// 8-bit adder's A/B/cin). Enumeration is bit-parallel, so
+    /// this bounds compile time, not table size (the adder node
+    /// stores no table).
+    pub adder_max_combinations: usize,
 }
 
 impl Default for LutLimits {
     fn default() -> Self {
         LutLimits {
             max_entries: 256,
-            max_inputs: 6,
+            max_inputs: 8,
             auto_cone_min_nodes: 4,
             auto_cone_max_nodes: 1024,
+            auto_cone_max_outputs: 32,
+            profit_min_saving_per_mille: 100,
+            adder_max_combinations: 131_072,
         }
     }
 }
@@ -87,20 +116,57 @@ impl LutLimits {
             max_inputs,
             auto_cone_min_nodes,
             auto_cone_max_nodes,
+            auto_cone_max_outputs: self.auto_cone_max_outputs.clamp(1, 64),
+            // 900 per mille (require a 90% estimated saving) is
+            // already "almost never fold"; beyond that the gate
+            // would just be a broken-looking abstraction switch.
+            // `usize::MAX` is the gate-disabled sentinel (a
+            // negative server-config value).
+            profit_min_saving_per_mille: if self.profit_min_saving_per_mille == usize::MAX {
+                usize::MAX
+            } else {
+                self.profit_min_saving_per_mille.min(900)
+            },
+            adder_max_combinations: self.adder_max_combinations.clamp(16, 1_048_576),
         }
     }
 
+    /// The profitability gate itself: `new_cost` and `old_cost`
+    /// are estimated event costs in the same arbitrary units
+    /// (see the passes for how each fold estimates them). Costs
+    /// are scaled by 1000 internally so small folds keep
+    /// resolution; a zero old cost never folds.
+    pub fn profitable(&self, old_cost: u64, new_cost: u64) -> bool {
+        let saving = self.sanitized().profit_min_saving_per_mille;
+        if saving == usize::MAX {
+            return true;
+        }
+        let saving = saving as u64;
+        old_cost > 0 && new_cost.saturating_mul(1000) <= old_cost.saturating_mul(1000 - saving)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn from_config_values(
         max_entries: i64,
         max_inputs: i64,
         auto_cone_min_nodes: i64,
         auto_cone_max_nodes: i64,
+        auto_cone_max_outputs: i64,
+        profit_min_saving_per_mille: i64,
+        adder_max_combinations: i64,
     ) -> LutLimits {
         LutLimits {
             max_entries: max_entries.max(0) as usize,
             max_inputs: max_inputs.max(0) as usize,
             auto_cone_min_nodes: auto_cone_min_nodes.max(0) as usize,
             auto_cone_max_nodes: auto_cone_max_nodes.max(0) as usize,
+            auto_cone_max_outputs: auto_cone_max_outputs.max(0) as usize,
+            profit_min_saving_per_mille: if profit_min_saving_per_mille < 0 {
+                usize::MAX
+            } else {
+                profit_min_saving_per_mille as usize
+            },
+            adder_max_combinations: adder_max_combinations.max(0) as usize,
         }
         .sanitized()
     }
@@ -677,17 +743,34 @@ mod tests {
         assert!(CompilerOptions::parse("--relaxed").relaxed);
         assert!(!CompilerOptions::parse("-o").relaxed);
         // LutLimits clamping: 0 and huge config values are safe.
-        let limits = LutLimits::from_config_values(0, 0, 0, 0);
+        let limits = LutLimits::from_config_values(0, 0, 0, 0, 0, -5, 0);
         assert_eq!(limits.max_entries, 16);
         assert_eq!(limits.max_inputs, 2);
         assert_eq!(limits.auto_cone_min_nodes, 2);
         assert!(limits.auto_cone_max_nodes >= limits.auto_cone_min_nodes);
-        let limits = LutLimits::from_config_values(i64::MAX, 100, 100, i64::MAX);
+        let limits = LutLimits::from_config_values(
+            i64::MAX,
+            100,
+            100,
+            i64::MAX,
+            i64::MAX,
+            i64::MAX,
+            i64::MAX,
+        );
         assert_eq!(limits.max_entries, 4096);
         assert_eq!(limits.max_inputs, 8);
         assert_eq!(limits.auto_cone_min_nodes, 64);
         assert_eq!(limits.auto_cone_max_nodes, 8192);
+        assert_eq!(limits.auto_cone_max_outputs, 64);
+        assert_eq!(limits.profit_min_saving_per_mille, 900);
+        assert_eq!(limits.adder_max_combinations, 1_048_576);
         assert_eq!(LutLimits::default().max_entries, 256);
+        assert_eq!(LutLimits::default().max_inputs, 8);
+        // Profitability gate: default requires an estimated 10%
+        // saving; 0 per mille folds on any non-worse estimate.
+        assert!(LutLimits::default().profitable(100, 90));
+        assert!(!LutLimits::default().profitable(100, 91));
+        assert!(!LutLimits::default().profitable(0, 0));
         let trusted = CompilerOptions::parse_trusted("--passes=analog-lut --print-after-all");
         assert_eq!(trusted.passes.as_deref(), Some("analog-lut"));
         assert!(trusted.print_after_all);

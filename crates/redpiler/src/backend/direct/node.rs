@@ -77,39 +77,41 @@ pub struct ForwardLink {
 
 impl ForwardLink {
     pub fn new(id: NodeId, side: bool, ss: u8) -> Self {
-        assert!(id.index() < (1 << 27));
+        assert!(id.index() < (1 << 25));
         // the clamp_weights compile pass should ensure ss < 15
         assert!(ss < 15);
         Self {
-            data: (id.index() as u32) << 5 | if side { 1 << 4 } else { 0 } | ss as u32,
+            data: (id.index() as u32) << 7 | if side { 1 << 6 } else { 0 } | ss as u32,
         }
     }
 
     pub fn node(self) -> NodeId {
         unsafe {
             // safety: ForwardLink is constructed using a NodeId
-            NodeId::from_index((self.data >> 5) as usize)
+            NodeId::from_index((self.data >> 7) as usize)
         }
     }
 
     pub fn side(self) -> bool {
-        self.data & (1 << 4) != 0
+        self.data & (1 << 6) != 0
     }
 
     pub fn ss(self) -> u8 {
-        (self.data & 0b1111) as u8
+        (self.data & 0b11_1111) as u8
     }
 
-    /// A typed-LUT input link: the ss field carries the input slot
-    /// instead of a decay distance (typed links have no decay; the
-    /// cone enumeration accounted for it). Only meaningful when
-    /// the target node is a `TypedLut`, which the update path
-    /// checks before interpreting the link.
+    /// A typed input link (TypedLut or Adder): the ss field
+    /// carries the input slot instead of a decay distance (typed
+    /// links have no decay; the enumeration accounted for it).
+    /// Only meaningful when the target node is a `TypedLut` or
+    /// `Adder`, which the update path checks before interpreting
+    /// the link. The field is 6 bits so an adder's 33 slots
+    /// (16-bit A/B/cin) fit.
     pub fn new_typed(id: NodeId, slot: u8) -> Self {
-        assert!(id.index() < (1 << 27));
-        assert!(slot < 8);
+        assert!(id.index() < (1 << 25));
+        assert!(slot < 64);
         Self {
-            data: (id.index() as u32) << 5 | (1 << 4) | slot as u32,
+            data: (id.index() as u32) << 7 | (1 << 6) | slot as u32,
         }
     }
 }
@@ -219,6 +221,10 @@ pub enum NodeType {
     TypedLut {
         lut_id: u32,
     },
+    /// Index into the backend's adder state storage.
+    Adder {
+        adder_id: u32,
+    },
 }
 
 /// Per-node LUT runtime states, kept out of `Node` so it stays small.
@@ -236,7 +242,12 @@ pub enum NodeType {
 pub struct LutStates {
     pub lut1: Vec<LutState>,
     pub lut2: Vec<Lut2State>,
-    pub typed_lut: Vec<TypedLutState>,
+    pub typed_lut: Vec<TypedLutOutput>,
+    pub typed_lut_groups: Vec<TypedLutGroupState>,
+    pub typed_lut_group_ids: Vec<u32>,
+    pub adder: Vec<AdderOutput>,
+    pub adder_groups: Vec<AdderGroupState>,
+    pub adder_group_ids: Vec<u32>,
     lut1_defs: FxHashSet<Arc<Lut1Def>>,
     lut2_defs: FxHashSet<Arc<Lut2Def>>,
     typed_lut_defs: FxHashSet<Arc<TypedLutDef>>,
@@ -321,24 +332,95 @@ impl LutStates {
         id as u32
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push_typed_lut(
         &mut self,
         table: Box<[u8]>,
         inputs: Box<[TypedInput]>,
         delay: u8,
-        initial_strengths: &[u8],
+        group: u32,
+        initial_strengths: Option<&[u8]>,
         declared_output: u8,
+        node_index: usize,
     ) -> u32 {
         let def = intern(
             &mut self.typed_lut_defs,
             TypedLutDef::new(table, inputs, delay),
         );
+        let group_index = if group != 0 {
+            self.typed_lut_group_ids
+                .iter()
+                .position(|id| *id == group)
+                .filter(|index| self.typed_lut_groups[*index].matches(&def.inputs, def.delay))
+        } else {
+            None
+        };
+        let (group_index, pos) = match group_index {
+            Some(index) => {
+                let pos = self.typed_lut_groups[index].register(
+                    def,
+                    initial_strengths,
+                    declared_output,
+                    node_index,
+                );
+                (index, pos)
+            }
+            None => {
+                self.typed_lut_group_ids.push(group);
+                self.typed_lut_groups.push(TypedLutGroupState::new(
+                    def,
+                    initial_strengths,
+                    declared_output,
+                    node_index,
+                ));
+                (self.typed_lut_groups.len() - 1, 0)
+            }
+        };
         let id = self.typed_lut.len();
-        self.typed_lut.push(TypedLutState::from_def(
-            def,
+        self.typed_lut.push(TypedLutOutput {
+            group: group_index,
+            pos,
+        });
+        id as u32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_adder(
+        &mut self,
+        width: u8,
+        mode: crate::compile_graph::AdderMode,
+        output_bit: u8,
+        group: u32,
+        input_delays: Box<[u8]>,
+        initial_strengths: Option<&[u8]>,
+        node_index: usize,
+    ) -> u32 {
+        let group_index = match self
+            .adder_group_ids
+            .iter()
+            .position(|id| *id == group)
+            .filter(|index| {
+                let state = &self.adder_groups[*index];
+                state.width == width && state.mode == mode
+            }) {
+            Some(index) => index,
+            None => {
+                self.adder_group_ids.push(group);
+                self.adder_groups.push(AdderGroupState::new(width, mode));
+                self.adder_groups.len() - 1
+            }
+        };
+        self.adder_groups[group_index].register(
+            output_bit,
+            node_index,
+            &input_delays,
             initial_strengths,
-            declared_output,
-        ));
+        );
+        let id = self.adder.len();
+        self.adder.push(AdderOutput {
+            group: group_index,
+            bit: output_bit,
+        });
         id as u32
     }
 
@@ -378,9 +460,10 @@ impl LutStates {
                 .map(|state| state.def.payload_bytes())
                 .sum::<usize>()
             + self
-                .typed_lut
+                .typed_lut_groups
                 .iter()
-                .map(|state| state.def.payload_bytes())
+                .flat_map(|group| group.defs.iter())
+                .map(|def| def.payload_bytes())
                 .sum::<usize>();
         stats
     }
@@ -404,11 +487,10 @@ impl LutStates {
         for state in &self.lut2 {
             add(state.heap_bytes(), state.heap_allocs());
         }
-        for state in &self.typed_lut {
-            add(
-                state.sampled.heap_bytes(),
-                usize::from(state.sampled.queue.spilled()),
-            );
+        for group in &self.typed_lut_groups {
+            for sampled in &group.sampled {
+                add(sampled.heap_bytes(), usize::from(sampled.queue.spilled()));
+            }
         }
         for group in &self.loop_groups {
             add(group.heap_bytes(), group.heap_allocs());
@@ -428,7 +510,12 @@ impl LutStates {
             (
                 self.typed_lut.len(),
                 self.typed_lut.capacity(),
-                std::mem::size_of::<TypedLutState>(),
+                std::mem::size_of::<TypedLutOutput>(),
+            ),
+            (
+                self.adder.len(),
+                self.adder.capacity(),
+                std::mem::size_of::<AdderOutput>(),
             ),
             (
                 self.loops.len(),
@@ -644,11 +731,16 @@ impl DedupBook {
         due_gen: u64,
         priority: TickPriority,
     ) {
-        if self.scheduled != Some((due_gen, priority as u8)) {
-            self.scheduled = Some((due_gen, priority as u8));
-            // Cap at the scheduler horizon: an early wakeup just
-            // reschedules for the remaining delay at its tick.
-            let delay = (due_gen.wrapping_sub(tick_gen) as usize).clamp(1, 63);
+        // Cap at the scheduler horizon: an early wakeup just
+        // reschedules for the remaining delay at its tick. The
+        // book must record the capped wake generation, not the
+        // final due generation, or the reschedule at the early
+        // wake dedups against itself and the delivery is lost
+        // (sampled delays over 63, e.g. a 100-stage cone).
+        let delay = (due_gen.wrapping_sub(tick_gen) as usize).clamp(1, 63);
+        let wake_gen = tick_gen.wrapping_add(delay as u64);
+        if self.scheduled != Some((wake_gen, priority as u8)) {
+            self.scheduled = Some((wake_gen, priority as u8));
             schedules.push((delay, priority));
         }
     }
@@ -901,7 +993,7 @@ pub struct SampledSnapshot {
 }
 
 impl SampledState {
-    fn snapshot(&self) -> SampledSnapshot {
+    pub(crate) fn snapshot(&self) -> SampledSnapshot {
         SampledSnapshot {
             delay: self.delay,
             queue: self.queue.iter().copied().collect(),
@@ -1710,33 +1802,46 @@ impl TypedLutDef {
     }
 }
 
-/// Runtime state of a `TypedLut` node: sampled semantics over the
-/// mixed-radix group tuple of its inputs. Input slot updates arrive
-/// through typed forward links (see `ForwardLink::new_typed`); an
-/// update that stays within the same group is a no-op, which is
-/// where the partition pays off at runtime too. The definition is
-/// shared; the current group tuple / index / sampled queue are
-/// per-instance.
-#[derive(Debug, Clone)]
-pub struct TypedLutState {
-    def: Arc<TypedLutDef>,
-    groups: SmallVec<[u8; 8]>,
-    index: usize,
-    sampled: SampledState,
+/// One output node of a grouped `TypedLut`: shared group state
+/// index plus position within the group.
+#[derive(Debug, Clone, Copy)]
+pub struct TypedLutOutput {
+    pub group: usize,
+    pub pos: usize,
 }
 
-impl TypedLutState {
-    fn from_def(
+/// Shared runtime state of one multi-output typed cone (decoder,
+/// ROM, shared-operand logic): one group tuple / table index for
+/// all outputs, one sampled queue per output. Only the first
+/// output node carries the typed input links, so an input change
+/// costs one boundary update for the whole cone instead of one
+/// per output (a 4-bit decoder otherwise receives 16 updates per
+/// address change, 55 of its 57 updates/tick under dense churn).
+/// Single-output cones are groups of one and behave exactly as
+/// before.
+#[derive(Debug, Clone)]
+pub struct TypedLutGroupState {
+    defs: Vec<Arc<TypedLutDef>>,
+    sampled: Vec<SampledState>,
+    pub(crate) node_indices: Vec<usize>,
+    groups: SmallVec<[u8; 8]>,
+    index: usize,
+}
+
+impl TypedLutGroupState {
+    fn new(
         def: Arc<TypedLutDef>,
-        initial_strengths: &[u8],
+        initial_strengths: Option<&[u8]>,
         declared_output: u8,
-    ) -> TypedLutState {
+        node_index: usize,
+    ) -> TypedLutGroupState {
+        let strengths = initial_strengths.unwrap_or(&[]);
         let groups: SmallVec<[u8; 8]> = def
             .inputs
             .iter()
             .enumerate()
             .map(|(i, input)| {
-                input.group_of[initial_strengths.get(i).copied().unwrap_or(0).min(15) as usize]
+                input.group_of[strengths.get(i).copied().unwrap_or(0).min(15) as usize]
             })
             .collect();
         let index = groups
@@ -1746,33 +1851,78 @@ impl TypedLutState {
             .sum::<usize>()
             .min(def.table.len().saturating_sub(1));
         let sampled = SampledState::new(def.delay, def.table[index], declared_output);
-        TypedLutState {
-            def,
+        TypedLutGroupState {
+            defs: vec![def],
+            sampled: vec![sampled],
+            node_indices: vec![node_index],
             groups,
             index,
-            sampled,
         }
     }
 
-    #[cfg(test)]
-    pub fn shares_def_with(&self, other: &TypedLutState) -> bool {
-        Arc::ptr_eq(&self.def, &other.def)
+    fn register(
+        &mut self,
+        def: Arc<TypedLutDef>,
+        initial_strengths: Option<&[u8]>,
+        declared_output: u8,
+        node_index: usize,
+    ) -> usize {
+        if let Some(strengths) = initial_strengths {
+            // The link-carrying output seeds the shared tuple.
+            for (i, input) in def.inputs.iter().enumerate() {
+                if i < self.groups.len() {
+                    self.groups[i] =
+                        input.group_of[strengths.get(i).copied().unwrap_or(0).min(15) as usize];
+                }
+            }
+            self.index = self
+                .groups
+                .iter()
+                .zip(def.strides.iter())
+                .map(|(group, stride)| *group as usize * stride)
+                .sum::<usize>()
+                .min(def.table.len().saturating_sub(1));
+        }
+        let index = self.index.min(def.table.len().saturating_sub(1));
+        self.sampled.push(SampledState::new(
+            def.delay,
+            def.table[index],
+            declared_output,
+        ));
+        self.defs.push(def);
+        self.node_indices.push(node_index);
+        self.defs.len() - 1
     }
 
-    pub fn function_output(&self) -> u8 {
-        self.def.table[self.index]
+    fn matches(&self, inputs: &[TypedInput], delay: u8) -> bool {
+        self.defs[0].delay == delay && &*self.defs[0].inputs == inputs
+    }
+
+    pub fn outputs_len(&self) -> usize {
+        self.defs.len()
     }
 
     pub fn inputs_len(&self) -> usize {
-        self.def.inputs.len()
+        self.defs[0].inputs.len()
     }
 
-    /// Definition + state snapshot for JIT compilation:
-    /// (table, per-slot group_of, strides, sampled state,
-    /// current groups, current index).
+    pub fn function_output(&self, pos: usize) -> u8 {
+        let def = &self.defs[pos];
+        def.table[self.index.min(def.table.len().saturating_sub(1))]
+    }
+
+    #[cfg(test)]
+    pub fn shares_def_with(&self, other: &TypedLutGroupState) -> bool {
+        Arc::ptr_eq(&self.defs[0], &other.defs[0])
+    }
+
+    /// Snapshot for JIT compilation (single-output groups only;
+    /// grouped cones stay interpreted so one tick can set every
+    /// sibling output).
     #[allow(clippy::type_complexity)]
     pub fn typed_jit(
         &self,
+        pos: usize,
     ) -> (
         Vec<u8>,
         Vec<[u8; 16]>,
@@ -1781,38 +1931,252 @@ impl TypedLutState {
         Vec<u8>,
         usize,
     ) {
+        let def = &self.defs[pos];
         (
-            self.def.table.to_vec(),
-            self.def.inputs.iter().map(|input| input.group_of).collect(),
-            self.def
-                .strides
-                .iter()
-                .map(|stride| *stride as u32)
-                .collect(),
-            self.sampled.snapshot(),
+            def.table.to_vec(),
+            def.inputs.iter().map(|input| input.group_of).collect(),
+            def.strides.iter().map(|stride| *stride as u32).collect(),
+            self.sampled[pos].snapshot(),
             self.groups.to_vec(),
             self.index,
         )
     }
 
-    pub fn update(&mut self, slot: u8, strength: u8, tick_gen: u64) -> Schedules {
+    /// One boundary update for the whole cone. Returns the
+    /// per-output sampling schedules: each output keeps its own
+    /// tick entry (and therefore its own position in the tick
+    /// queue), because merging them into one carrier tick moved
+    /// sampling/delivery across same-tick upstream changes and
+    /// lamp depower entries and broke exact equivalence
+    /// (decoder fuzz counterexample). The saving is the update
+    /// fanout, which was the dominant term.
+    pub fn update(&mut self, slot: u8, strength: u8, tick_gen: u64) -> Vec<(usize, Schedules)> {
         let slot = slot as usize;
-        if slot >= self.def.inputs.len() {
-            return Schedules::new();
+        let def = &self.defs[0];
+        if slot >= def.inputs.len() {
+            return Vec::new();
         }
-        let group = self.def.inputs[slot].group_of[strength.min(15) as usize];
+        let group = def.inputs[slot].group_of[strength.min(15) as usize];
         if group == self.groups[slot] {
-            return Schedules::new();
+            return Vec::new();
         }
-        self.index = self.index - self.groups[slot] as usize * self.def.strides[slot]
-            + group as usize * self.def.strides[slot];
+        self.index = self.index - self.groups[slot] as usize * def.strides[slot]
+            + group as usize * def.strides[slot];
         self.groups[slot] = group;
-        self.sampled.update(self.function_output(), tick_gen)
+        let mut schedules = Vec::new();
+        for pos in 0..self.defs.len() {
+            let output = self.function_output(pos);
+            let pos_schedules = self.sampled[pos].update(output, tick_gen);
+            if !pos_schedules.is_empty() {
+                schedules.push((pos, pos_schedules));
+            }
+        }
+        schedules
     }
 
-    pub fn tick(&mut self, tick_gen: u64) -> (u8, Schedules) {
-        let output = self.function_output();
-        self.sampled.tick(output, tick_gen)
+    pub fn tick_pos(&mut self, pos: usize, tick_gen: u64) -> (u8, Schedules) {
+        let function = self.function_output(pos);
+        self.sampled[pos].tick(function, tick_gen)
+    }
+}
+
+/// One output node of a folded adder: which shared group state it
+/// belongs to, which bit it drives, and its backend node index
+/// (so a group tick can set sibling outputs).
+#[derive(Debug, Clone, Copy)]
+pub struct AdderOutput {
+    pub group: usize,
+    pub bit: u8,
+}
+
+/// Shared runtime state of one folded adder/subtractor. All
+/// output bits share one state and only the first output node
+/// receives the typed input links, so an input change costs one
+/// update for the whole adder instead of one per output bit
+/// (per-output duplication made the fold a pessimization: 9
+/// outputs x 17 inputs). Per output bit, applied input bits are
+/// a mask over the `2*width+1` slots; an input change is queued
+/// per output with its due generation
+/// (`change_gen + delays[bit][slot]`) — the history buffer that
+/// absorbs per-input delay skew without physical late repeaters.
+/// At a tick, every due entry is applied and each output's
+/// formula bit is evaluated. Pulses keep their width, shifted by
+/// the slot's delay. Settled guarantee: inputs stable for the
+/// maximum delay give the exact formula output; the original
+/// circuit's intermediate glitches are not reproduced (see
+/// `compile_graph::NodeType::Adder`).
+#[derive(Debug, Clone)]
+pub struct AdderGroupState {
+    width: u8,
+    mode: crate::compile_graph::AdderMode,
+    /// Per output bit (0..=width): per-slot arrival delays.
+    delays: Vec<SmallVec<[u8; 17]>>,
+    applied: Vec<u32>,
+    /// Applied bits with every queued change folded in, per
+    /// output bit: update coalescing without scanning the queue.
+    latest: Vec<u32>,
+    /// Pending changes bucketed by due generation modulo 128:
+    /// (due generation, output bit, slot, value). A flat queue
+    /// made every tick scan ~1000 entries under dense input
+    /// churn (17 inputs x 9 outputs queued per tick).
+    pending: Vec<Vec<(u64, u8, u8, bool)>>,
+    /// Bitmask of due generations (mod 128) with a tick already
+    /// scheduled, so many changes landing on the same due
+    /// generation schedule one tick, not one each.
+    scheduled: [u64; 2],
+    /// Backend node index per output bit, if registered.
+    outputs: Vec<Option<usize>>,
+}
+
+impl AdderGroupState {
+    fn new(width: u8, mode: crate::compile_graph::AdderMode) -> AdderGroupState {
+        let outputs = width as usize + 1;
+        AdderGroupState {
+            width,
+            mode,
+            delays: vec![SmallVec::new(); outputs],
+            applied: vec![0; outputs],
+            latest: vec![0; outputs],
+            pending: vec![Vec::new(); 128],
+            scheduled: [0; 2],
+            outputs: vec![None; outputs],
+        }
+    }
+
+    fn register(
+        &mut self,
+        bit: u8,
+        node_index: usize,
+        input_delays: &[u8],
+        initial_strengths: Option<&[u8]>,
+    ) {
+        let bit = bit as usize;
+        if bit >= self.outputs.len() {
+            return;
+        }
+        self.outputs[bit] = Some(node_index);
+        self.delays[bit] = input_delays.iter().copied().collect();
+        if let Some(strengths) = initial_strengths {
+            let mut applied = 0u32;
+            for (slot, strength) in strengths.iter().enumerate() {
+                if *strength > 0 && slot < 32 {
+                    applied |= 1 << slot;
+                }
+            }
+            for entry in self.applied.iter_mut() {
+                *entry = applied;
+            }
+            for entry in self.latest.iter_mut() {
+                *entry = applied;
+            }
+        }
+    }
+
+    pub fn function_output(&self, bit: u8) -> u8 {
+        let width = self.width as usize;
+        let applied = self.applied.get(bit as usize).copied().unwrap_or(0);
+        let mask = if width >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << width) - 1
+        };
+        let a = applied & mask;
+        let b = (applied >> width) & mask;
+        let cin = applied >> (2 * width) & 1 == 1;
+        let (sum, carry) = self.mode.evaluate(self.width, a, b, cin);
+        let value = if (bit as usize) < width {
+            sum >> bit & 1 == 1
+        } else {
+            carry
+        };
+        if value {
+            15
+        } else {
+            0
+        }
+    }
+
+    pub fn update(&mut self, slot: u8, strength: u8, tick_gen: u64) -> Schedules {
+        let mut schedules = Schedules::new();
+        let value = strength > 0;
+        // Dependency pruning: sum bit i depends only on a_j/b_j
+        // for j <= i and cin; carry-out on everything. Queueing
+        // every output for every slot multiplied the work.
+        let width = self.width as usize;
+        let first_bit = if (slot as usize) < width {
+            slot as usize
+        } else if (slot as usize) < 2 * width {
+            slot as usize - width
+        } else {
+            0
+        };
+        for bit in first_bit..self.outputs.len() {
+            if (self.latest[bit] >> slot & 1 == 1) == value {
+                continue;
+            }
+            if value {
+                self.latest[bit] |= 1 << slot;
+            } else {
+                self.latest[bit] &= !(1 << slot);
+            }
+            let delay = self.delays[bit]
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(1)
+                .max(1) as u64;
+            let due = tick_gen.wrapping_add(delay);
+            self.pending[(due % 128) as usize].push((due, bit as u8, slot, value));
+            let mask_bit = due % 128;
+            if self.scheduled[(mask_bit / 64) as usize] >> (mask_bit % 64) & 1 == 0 {
+                self.scheduled[(mask_bit / 64) as usize] |= 1 << (mask_bit % 64);
+                schedules.push((delay.min(63) as usize, mchprs_world::TickPriority::Normal));
+            }
+        }
+        schedules
+    }
+
+    /// Apply due entries; returns `(node_index, strength)` for
+    /// every registered output plus reschedules.
+    pub fn tick(&mut self, tick_gen: u64) -> (Vec<(usize, u8)>, Schedules) {
+        let mut schedules = Schedules::new();
+        let mask_bit = tick_gen % 128;
+        self.scheduled[(mask_bit / 64) as usize] &= !(1 << (mask_bit % 64));
+        // Drain this generation's bucket. Entries due a whole
+        // bucket cycle later (delay > 128) stay for their tick.
+        let bucket = std::mem::take(&mut self.pending[(tick_gen % 128) as usize]);
+        let mut next_due: Option<u64> = None;
+        let mut dirty: u32 = 0;
+        for (due, bit, slot, value) in bucket {
+            if due <= tick_gen {
+                dirty |= 1 << bit;
+                if value {
+                    self.applied[bit as usize] |= 1 << slot;
+                } else {
+                    self.applied[bit as usize] &= !(1 << slot);
+                }
+            } else {
+                next_due = Some(next_due.map_or(due, |next: u64| next.min(due)));
+                self.pending[(tick_gen % 128) as usize].push((due, bit, slot, value));
+            }
+        }
+        if let Some(next_due) = next_due {
+            let mask_bit = next_due % 128;
+            if self.scheduled[(mask_bit / 64) as usize] >> (mask_bit % 64) & 1 == 0 {
+                self.scheduled[(mask_bit / 64) as usize] |= 1 << (mask_bit % 64);
+                let delay = next_due.saturating_sub(tick_gen).clamp(1, 63) as usize;
+                schedules.push((delay, mchprs_world::TickPriority::Normal));
+            }
+        }
+        let outputs = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| dirty >> bit & 1 == 1)
+            .filter_map(|(bit, node_index)| {
+                node_index.map(|node_index| (node_index, self.function_output(bit as u8)))
+            })
+            .collect();
+        (outputs, schedules)
     }
 }
 
@@ -1882,12 +2246,33 @@ pub struct LoopGroupState {
     /// sequence need not cycle within any small bound).
     transform_pow2: Vec<[u8; 16]>,
     /// Tape index -> write override for one effective generation.
-    overrides: rustc_hash::FxHashMap<usize, LoopOverride>,
+    /// A flat vector for ordinary ring sizes: `output_at` runs on
+    /// every reader wakeup and a hash lookup per call (times the
+    /// 63-step wakeup scan) dominated idle activity. Very large
+    /// rings keep a hash map so the vector cannot blow up memory.
+    overrides: OverrideStore,
+    /// Materialized future tape for identity-transform,
+    /// non-inverting rings: `values[tape]` is what the cell will
+    /// read once every recorded write is effective (writes are
+    /// recorded one generation ahead, so this is exactly the
+    /// value at every future generation). Run boundaries are
+    /// maintained incrementally, so a reader's next wakeup is a
+    /// binary search instead of a 63-step scan of `output_at`,
+    /// and a write that does not change the future tape does not
+    /// wake readers at all. `None` for transforming/inverting
+    /// rings, whose cell values depend on elapsed time.
+    effective: Option<EffectiveTape>,
     /// `Some(v)` if every slot holds `v` (computed once; slots
     /// never change, writes live in `overrides`). `is_constant`
     /// runs on every reader wakeup and must not scan the tape.
     slots_constant: Option<u8>,
     transform_is_identity: bool,
+    /// Write ports in this group, counted at compile time. A
+    /// held write that is a no-op (every cell already satisfies
+    /// it) only needs to keep ticking when another writer could
+    /// break that state; a sole writer can stop ticking until
+    /// its input changes.
+    pub writers: usize,
 }
 
 /// Writes landing on one tape cell at one effective generation.
@@ -1907,14 +2292,259 @@ struct LoopOverride {
     /// must follow it.
     base_corrected: bool,
     prev: Option<(u64, u8)>,
-    /// Writer -> (mode, input, is counterpart-cell contribution).
-    contributions: std::collections::BTreeMap<(usize, bool), (LoopWriteMode, u8, bool)>,
+    /// (writer, is counterpart-cell contribution, mode, input).
+    /// A small vector: writers per cell are few, and a tree node
+    /// allocation per held-write tick was a measurable cost.
+    contributions: SmallVec<[(usize, bool, LoopWriteMode, u8); 2]>,
+}
+
+impl LoopOverride {
+    fn contribution(&self, writer: usize, counterpart: bool) -> Option<(LoopWriteMode, u8)> {
+        self.contributions
+            .iter()
+            .find(|(w, c, _, _)| *w == writer && *c == counterpart)
+            .map(|(_, _, mode, input)| (*mode, *input))
+    }
+
+    fn set_contribution(
+        &mut self,
+        writer: usize,
+        counterpart: bool,
+        mode: LoopWriteMode,
+        input: u8,
+    ) {
+        if let Some(entry) = self
+            .contributions
+            .iter_mut()
+            .find(|(w, c, _, _)| *w == writer && *c == counterpart)
+        {
+            entry.2 = mode;
+            entry.3 = input;
+        } else {
+            self.contributions.push((writer, counterpart, mode, input));
+        }
+    }
+
+    fn remove_contribution(&mut self, writer: usize, counterpart: bool) -> bool {
+        match self
+            .contributions
+            .iter()
+            .position(|(w, c, _, _)| *w == writer && *c == counterpart)
+        {
+            Some(pos) => {
+                self.contributions.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Override storage: flat vector indexed by tape position for
+/// rings up to 8192 cells, hash map beyond that.
+#[derive(Debug, Clone)]
+enum OverrideStore {
+    Vec(Vec<Option<LoopOverride>>),
+    Map(rustc_hash::FxHashMap<usize, LoopOverride>),
+}
+
+impl OverrideStore {
+    fn new(period: usize) -> OverrideStore {
+        if period <= 8192 {
+            OverrideStore::Vec(vec![None; period])
+        } else {
+            OverrideStore::Map(Default::default())
+        }
+    }
+
+    fn get(&self, tape: usize) -> Option<&LoopOverride> {
+        match self {
+            OverrideStore::Vec(slots) => slots.get(tape).and_then(Option::as_ref),
+            OverrideStore::Map(map) => map.get(&tape),
+        }
+    }
+
+    fn get_mut(&mut self, tape: usize) -> Option<&mut LoopOverride> {
+        match self {
+            OverrideStore::Vec(slots) => slots.get_mut(tape).and_then(Option::as_mut),
+            OverrideStore::Map(map) => map.get_mut(&tape),
+        }
+    }
+
+    fn insert(&mut self, tape: usize, over: LoopOverride) {
+        match self {
+            OverrideStore::Vec(slots) => {
+                if let Some(slot) = slots.get_mut(tape) {
+                    *slot = Some(over);
+                }
+            }
+            OverrideStore::Map(map) => {
+                map.insert(tape, over);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            OverrideStore::Vec(slots) => slots.iter().filter(|slot| slot.is_some()).count(),
+            OverrideStore::Map(map) => map.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            OverrideStore::Vec(slots) => slots.iter().all(Option::is_none),
+            OverrideStore::Map(map) => map.is_empty(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            OverrideStore::Vec(slots) => {
+                slots.capacity() * std::mem::size_of::<Option<LoopOverride>>()
+            }
+            OverrideStore::Map(map) => map.len() * (std::mem::size_of::<LoopOverride>() + 32),
+        }
+    }
+}
+
+/// Future tape of an identity-transform ring (see
+/// `LoopGroupState::effective`): cell values once recorded
+/// writes are effective, the set of run boundaries
+/// (`values[b] != values[b - 1]`), and per-value cell counts
+/// for uniform/min/max queries.
+#[derive(Debug, Clone)]
+struct EffectiveTape {
+    values: Box<[u8]>,
+    /// Run-boundary bitset (bit b set iff values[b] !=
+    /// values[b-1]). A bitset, not a tree set: a held write
+    /// updates two boundaries per tick and tree node
+    /// allocation dominated that path.
+    boundaries: Box<[u64]>,
+    counts: [usize; 16],
+}
+
+impl EffectiveTape {
+    fn new(slots: &[u8]) -> EffectiveTape {
+        let period = slots.len();
+        let mut boundaries = vec![0u64; period.div_ceil(64)].into_boxed_slice();
+        let mut counts = [0usize; 16];
+        for (i, &value) in slots.iter().enumerate() {
+            counts[value.min(15) as usize] += 1;
+            if period > 1 && value != slots[(i + period - 1) % period] {
+                boundaries[i / 64] |= 1 << (i % 64);
+            }
+        }
+        EffectiveTape {
+            values: slots.into(),
+            boundaries,
+            counts,
+        }
+    }
+
+    /// Set one cell's future value; returns whether it changed.
+    fn set(&mut self, tape: usize, value: u8) -> bool {
+        let period = self.values.len();
+        if period == 0 || tape >= period {
+            return false;
+        }
+        let value = value.min(15);
+        let old = self.values[tape];
+        if old == value {
+            return false;
+        }
+        self.values[tape] = value;
+        self.counts[old.min(15) as usize] -= 1;
+        self.counts[value as usize] += 1;
+        if period > 1 {
+            for boundary in [tape, (tape + 1) % period] {
+                let prev = self.values[(boundary + period - 1) % period];
+                if self.values[boundary] != prev {
+                    self.boundaries[boundary / 64] |= 1 << (boundary % 64);
+                } else {
+                    self.boundaries[boundary / 64] &= !(1 << (boundary % 64));
+                }
+            }
+        }
+        true
+    }
+
+    fn greatest_boundary_le(&self, index: usize) -> Option<usize> {
+        let mut word = index / 64;
+        let mask = if index % 64 == 63 {
+            u64::MAX
+        } else {
+            (1u64 << (index % 64 + 1)) - 1
+        };
+        let mut bits = self.boundaries.get(word).copied().unwrap_or(0) & mask;
+        loop {
+            if bits != 0 {
+                return Some(word * 64 + 63 - bits.leading_zeros() as usize);
+            }
+            if word == 0 {
+                return None;
+            }
+            word -= 1;
+            bits = self.boundaries[word];
+        }
+    }
+
+    fn uniform(&self) -> Option<u8> {
+        (0..16u8).find(|&value| self.counts[value as usize] == self.values.len())
+    }
+
+    fn min_value(&self) -> u8 {
+        (0..16u8)
+            .find(|&value| self.counts[value as usize] > 0)
+            .unwrap_or(0)
+    }
+
+    fn max_value(&self) -> u8 {
+        (0..16u8)
+            .rev()
+            .find(|&value| self.counts[value as usize] > 0)
+            .unwrap_or(0)
+    }
+
+    /// Smallest delay `d >= 1` at which a reader whose current
+    /// tape index is `tape0` and whose current output is
+    /// `current` sees a different value: the first position
+    /// going backward from `tape0 - 1` whose future value is not
+    /// `current`. `None` when every future value is `current`
+    /// (the reader never needs to wake until a write changes
+    /// the tape, and writes wake readers themselves).
+    fn next_change_delay(&self, tape0: usize, current: u8) -> Option<usize> {
+        let period = self.values.len();
+        if period == 0 {
+            return None;
+        }
+        let tape0 = tape0 % period;
+        if let Some(uniform) = self.uniform() {
+            return if uniform == current { None } else { Some(1) };
+        }
+        let prev = (tape0 + period - 1) % period;
+        if self.values[prev] != current {
+            return Some(1);
+        }
+        // The run of `current` containing `prev` starts at the
+        // greatest boundary at or before `prev`, wrapping to the
+        // greatest boundary overall when the run crosses index 0.
+        // The change is one position before the run start.
+        let start = self
+            .greatest_boundary_le(prev)
+            .or_else(|| self.greatest_boundary_le(period - 1))?;
+        // Change position is one before the run start; delay is
+        // the backward distance from `tape0` to it, in 1..=period.
+        let change = (start + period - 1) % period;
+        let delay = (tape0 + period - change) % period;
+        Some(if delay == 0 { period } else { delay })
+    }
 }
 
 impl LoopOverride {
     fn value(&self) -> u8 {
         let mut best: Option<(u8, LoopWriteMode, u8)> = None;
-        for &(mode, input, _) in self.contributions.values() {
+        for &(_, _, mode, input) in &self.contributions {
             let priority = mode.priority();
             match best {
                 Some((best_priority, _, best_input))
@@ -1940,23 +2570,37 @@ impl LoopGroupState {
             *slot = (*slot).min(15);
         }
         let transform = transform.map(|value| value.min(15));
-        let mut pow2 = vec![transform];
-        for _ in 1..64 {
-            let last = *pow2.last().unwrap();
-            pow2.push(core::array::from_fn(|x| last[last[x] as usize]));
+        let transform_is_identity = transform.iter().enumerate().all(|(x, y)| x as u8 == *y);
+        // Identity rings never consult the power table
+        // (`apply_transform` returns early); building 64 tables
+        // per group was pure working-set waste.
+        let mut pow2 = Vec::new();
+        if !transform_is_identity {
+            pow2.push(transform);
+            for _ in 1..64 {
+                let last = *pow2.last().unwrap();
+                pow2.push(core::array::from_fn(|x| last[last[x] as usize]));
+            }
         }
         let slots_constant = match slots.first() {
             Some(&first) if slots.iter().all(|slot| *slot == first) => Some(first),
             _ => None,
         };
-        let transform_is_identity = transform.iter().enumerate().all(|(x, y)| x as u8 == *y);
+        let effective = if transform_is_identity && invert_period == 0 {
+            Some(EffectiveTape::new(&slots))
+        } else {
+            None
+        };
+        let overrides = OverrideStore::new(slots.len());
         LoopGroupState {
             slots,
             transform,
             invert_period,
             transform_pow2: pow2,
-            overrides: Default::default(),
+            overrides,
+            effective,
             slots_constant,
+            writers: 0,
             transform_is_identity,
         }
     }
@@ -1964,11 +2608,47 @@ impl LoopGroupState {
     fn heap_bytes(&self) -> usize {
         self.slots.len()
             + self.transform_pow2.capacity() * 16
-            + self.overrides.len() * (std::mem::size_of::<LoopOverride>() + 32)
+            + self.overrides.heap_bytes()
+            + self
+                .effective
+                .as_ref()
+                .map_or(0, |tape| tape.values.len() + tape.boundaries.len() * 8)
     }
 
     fn heap_allocs(&self) -> usize {
-        1 + usize::from(self.transform_pow2.capacity() > 0) + self.overrides.len()
+        1 + usize::from(self.transform_pow2.capacity() > 0)
+            + self.overrides.len()
+            + usize::from(self.effective.is_some())
+    }
+
+    /// Record a cell's future value in the effective tape;
+    /// returns whether it changed. Without an effective tape
+    /// (transforming/inverting ring) every write counts as a
+    /// change, so readers wake exactly as before.
+    fn note_effective(&mut self, tape: usize, value: u8) -> bool {
+        match &mut self.effective {
+            Some(effective) => effective.set(tape, value),
+            None => true,
+        }
+    }
+
+    /// Whether a held write of `mode`/`value` can no longer
+    /// change the tape: every cell already satisfies it. The
+    /// write port still ticks every generation while held (a
+    /// foreign write could make the tape non-uniform again, and
+    /// the held input must force the next arriving cell), but
+    /// it skips the tape write and the reader-wake scan.
+    pub fn held_write_noop(&self, mode: LoopWriteMode, value: u8) -> bool {
+        let Some(effective) = &self.effective else {
+            return false;
+        };
+        match mode {
+            LoopWriteMode::Set => effective.uniform() == Some(15),
+            LoopWriteMode::Clear => effective.uniform() == Some(0),
+            LoopWriteMode::Analog => effective.uniform() == Some(value.min(15)),
+            LoopWriteMode::Or => effective.min_value() >= value.min(15),
+            LoopWriteMode::Subtract => value == 0 || effective.max_value() == 0,
+        }
     }
 
     pub fn matches(&self, slots: &[u8], transform: [u8; 16], invert_period: u16) -> bool {
@@ -2033,7 +2713,7 @@ impl LoopGroupState {
             return 0;
         }
         let tape = (offset as i64 - (tick_gen % period as u64) as i64).rem_euclid(period) as usize;
-        if let Some(over) = self.overrides.get(&tape) {
+        if let Some(over) = self.overrides.get(tape) {
             if tick_gen >= over.effective_gen {
                 let elapsed = tick_gen - over.effective_gen;
                 return self.apply_transform(self.flip_written(over.value(), elapsed), elapsed);
@@ -2053,7 +2733,11 @@ impl LoopGroupState {
     /// at ring position `offset` next tick. Re-recording from the
     /// same writer in the same generation replaces its contribution
     /// (the input changed again before the tick; the ring element
-    /// samples at the tick). Returns the tape index written.
+    /// samples at the tick). Returns whether the future tape
+    /// changed; when it did not, readers need no wakeup (their
+    /// boundary chain already accounts for the tape, and a
+    /// constant tape needs no wakeup at all). Transforming and
+    /// inverting rings always report a change.
     pub fn write(
         &mut self,
         writer: usize,
@@ -2062,8 +2746,8 @@ impl LoopGroupState {
         mode: LoopWriteMode,
         value: u8,
         predecessor_first: bool,
-    ) -> usize {
-        let tape = self.write_inner(
+    ) -> bool {
+        let mut changed = self.write_inner(
             writer,
             offset,
             tick_gen,
@@ -2084,7 +2768,7 @@ impl LoopGroupState {
         };
         if self.invert_period > 0 && (forced == 0 || forced == 15) {
             let period = self.invert_period as u64;
-            self.write_inner(
+            changed |= self.write_inner(
                 writer,
                 offset,
                 tick_gen.wrapping_add(period),
@@ -2094,7 +2778,7 @@ impl LoopGroupState {
                 false,
             );
         }
-        tape
+        changed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2107,16 +2791,16 @@ impl LoopGroupState {
         value: u8,
         counterpart: bool,
         predecessor_first: bool,
-    ) -> usize {
+    ) -> bool {
         let period = self.slots.len() as i64;
         if period == 0 {
-            return 0;
+            return false;
         }
         let value = value.min(15);
         let effective_gen = tick_gen.wrapping_add(1);
         let tape =
             (offset as i64 - (effective_gen % period as u64) as i64).rem_euclid(period) as usize;
-        let existing = self.overrides.get(&tape);
+        let existing = self.overrides.get(tape);
         // Held idempotent write (Set/Clear/Analog with the same
         // value) rewriting a cell this writer already forced on an
         // earlier lap: the resolved value cannot change, so skip
@@ -2134,9 +2818,9 @@ impl LoopGroupState {
             && let Some(over) = existing
             && over.effective_gen <= tick_gen
             && over.contributions.len() == 1
-            && over.contributions.get(&(writer, false)) == Some(&(mode, value, false))
+            && over.contribution(writer, false) == Some((mode, value))
         {
-            return tape;
+            return false;
         }
         // Base for Or/Subtract resolution. The original element
         // samples its predecessor at the effective tick; if the
@@ -2166,62 +2850,64 @@ impl LoopGroupState {
         if let Some(over) = existing
             && over.effective_gen == effective_gen
         {
-            let over = self.overrides.get_mut(&tape).unwrap();
+            let over = self.overrides.get_mut(tape).unwrap();
             if let Some(base) = corrected_base {
                 over.base = base;
                 over.base_corrected = true;
             }
-            over.contributions
-                .insert((writer, counterpart), (mode, value, counterpart));
-            self.refresh_successor_base(tape, offset, effective_gen);
-            return tape;
-        }
-        let base = corrected_base.unwrap_or_else(|| self.output_at(offset, effective_gen));
-        let prev = match existing {
-            Some(over) if over.effective_gen <= tick_gen => {
-                Some((over.effective_gen, over.value()))
-            }
-            Some(over) => over.prev,
-            None => None,
-        };
-        let mut contributions = std::collections::BTreeMap::new();
-        contributions.insert((writer, counterpart), (mode, value, counterpart));
-        self.overrides.insert(
-            tape,
-            LoopOverride {
+            over.set_contribution(writer, counterpart, mode, value);
+            let value = over.value();
+            let changed = self.note_effective(tape, value);
+            changed | self.refresh_successor_base(tape, offset, effective_gen)
+        } else {
+            let base = corrected_base.unwrap_or_else(|| self.output_at(offset, effective_gen));
+            let prev = match existing {
+                Some(over) if over.effective_gen <= tick_gen => {
+                    Some((over.effective_gen, over.value()))
+                }
+                Some(over) => over.prev,
+                None => None,
+            };
+            let mut over = LoopOverride {
                 effective_gen,
                 base,
                 base_corrected: predecessor_first,
                 prev,
-                contributions,
-            },
-        );
-        self.refresh_successor_base(tape, offset, effective_gen);
-        tape
+                contributions: SmallVec::new(),
+            };
+            over.set_contribution(writer, counterpart, mode, value);
+            let value = over.value();
+            self.overrides.insert(tape, over);
+            let changed = self.note_effective(tape, value);
+            changed | self.refresh_successor_base(tape, offset, effective_gen)
+        }
     }
 
     /// If the successor cell's override for the same effective
     /// generation carries a predecessor-first corrected base, that
     /// base is this cell's new output; refresh it after this
     /// cell's write changes.
-    fn refresh_successor_base(&mut self, tape: usize, offset: usize, effective_gen: u64) {
+    fn refresh_successor_base(&mut self, tape: usize, offset: usize, effective_gen: u64) -> bool {
         let period = self.slots.len();
         if period <= 1 {
-            return;
+            return false;
         }
         // Tape index is (offset - effective_gen) mod period, so
         // the successor offset's cell is tape + 1.
         let successor_tape = (tape + 1) % period;
         let needs_refresh = self
             .overrides
-            .get(&successor_tape)
+            .get(successor_tape)
             .is_some_and(|over| over.base_corrected && over.effective_gen == effective_gen);
         if needs_refresh {
             let base = self.transform[self.output_at(offset, effective_gen).min(15) as usize];
-            if let Some(over) = self.overrides.get_mut(&successor_tape) {
+            if let Some(over) = self.overrides.get_mut(successor_tape) {
                 over.base = base;
+                let value = over.value();
+                return self.note_effective(successor_tape, value);
             }
         }
+        false
     }
 
     /// Retract writer `writer`'s contribution recorded at
@@ -2233,21 +2919,24 @@ impl LoopGroupState {
     /// a bit. (If the repeater was unpowered, the pulse is extended
     /// and the write stands; the caller decides.) Other writers'
     /// contributions to the same cell are untouched.
-    pub fn retract_write(&mut self, writer: usize, offset: usize, tick_gen: u64) {
+    /// Returns whether the future tape changed (see `write`).
+    pub fn retract_write(&mut self, writer: usize, offset: usize, tick_gen: u64) -> bool {
         let period = self.slots.len() as i64;
         if period == 0 {
-            return;
+            return false;
         }
         let effective_gen = tick_gen.wrapping_add(1);
         let tape =
             (offset as i64 - (effective_gen % period as u64) as i64).rem_euclid(period) as usize;
-        let had_primary = match self.overrides.get_mut(&tape) {
-            Some(over)
-                if over.effective_gen == effective_gen
-                    && over.contributions.contains_key(&(writer, false)) =>
-            {
-                over.contributions.remove(&(writer, false));
-                true
+        let mut changed = false;
+        let had_primary = match self.overrides.get_mut(tape) {
+            Some(over) if over.effective_gen == effective_gen => {
+                let removed = over.remove_contribution(writer, false);
+                if removed {
+                    let value = over.value();
+                    changed = self.note_effective(tape, value);
+                }
+                removed
             }
             _ => false,
         };
@@ -2260,16 +2949,16 @@ impl LoopGroupState {
             let counterpart_gen = effective_gen.wrapping_add(self.invert_period as u64);
             let counterpart_tape = (offset as i64 - (counterpart_gen % period as u64) as i64)
                 .rem_euclid(period) as usize;
-            if let Some(over) = self.overrides.get_mut(&counterpart_tape)
+            if let Some(over) = self.overrides.get_mut(counterpart_tape)
                 && over.effective_gen == counterpart_gen
-                && over.contributions.contains_key(&(writer, true))
             {
-                over.contributions.remove(&(writer, true));
+                over.remove_contribution(writer, true);
             }
         }
         if had_primary {
-            self.refresh_successor_base(tape, offset, effective_gen);
+            changed |= self.refresh_successor_base(tape, offset, effective_gen);
         }
+        changed
     }
 
     /// Value at ring position `offset` at generation `tick_gen`
@@ -2540,28 +3229,28 @@ impl LoopState {
             return None;
         }
         let current = group.output_at(self.offset, tick_gen);
-        // Fast path for plain repeater rings (identity transform,
-        // no write overrides, not inverting): the output at delay
-        // `d` is a plain slot lookup, so scan slots directly
-        // instead of paying `output_at` (override map + transform)
-        // per delay. This scan runs on every read-port wakeup and
-        // dominated sparse activity.
-        if group.transform_is_identity && group.overrides.is_empty() && group.invert_period == 0 {
+        // Identity-transform rings maintain the future tape and
+        // its run boundaries incrementally, so the next change
+        // is a binary search. This runs on every reader wakeup;
+        // the old 63-step `output_at` scan (hash lookup per
+        // step once writes existed) dominated idle activity.
+        // A constant future tape needs no wakeup at all: the
+        // next write that changes it wakes readers itself.
+        if let Some(effective) = &group.effective {
             let period = group.slots.len();
-            if period > 0 {
-                let tape = (self.offset as i64 - (tick_gen % period as u64) as i64)
-                    .rem_euclid(period as i64) as usize;
-                for delay in 1..=cap.min(period) {
-                    let output = group.slots[(tape + period - delay % period) % period];
-                    if output != current {
-                        return Some((delay, self.wake_priority(output, current)));
-                    }
-                }
-                if group.is_constant(current) {
-                    return None;
-                }
-                return Some((cap, self.wake_priority(current, current)));
+            if period == 0 {
+                return None;
             }
+            let tape = (self.offset as i64 - (tick_gen % period as u64) as i64)
+                .rem_euclid(period as i64) as usize;
+            return match effective.next_change_delay(tape, current) {
+                None => None,
+                Some(delay) if delay <= cap => {
+                    let output = effective.values[(tape + period - delay % period) % period];
+                    Some((delay, self.wake_priority(output, current)))
+                }
+                Some(_) => Some((cap, self.wake_priority(current, current))),
+            };
         }
         // Scanning past the scheduler horizon only to learn the
         // direction of a later change is wasted work (the priority
@@ -2584,5 +3273,87 @@ impl LoopState {
         } else {
             Some((cap, self.wake_priority(current, current)))
         }
+    }
+}
+
+#[cfg(test)]
+mod effective_tape_tests {
+    use super::EffectiveTape;
+
+    /// next_change_delay against a brute-force backward scan,
+    /// over random tapes, point updates, and current values
+    /// (including currents that disagree with the tape, the
+    /// not-yet-effective write case).
+    #[test]
+    fn next_change_delay_matches_brute_force() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2000 {
+            let period = 1 + (rng() % 40) as usize;
+            let slots: Vec<u8> = (0..period).map(|_| (rng() % 4) as u8).collect();
+            let mut tape = EffectiveTape::new(&slots);
+            for _ in 0..20 {
+                let at = (rng() as usize) % period;
+                tape.set(at, (rng() % 4) as u8);
+            }
+            for tape0 in 0..period {
+                for current in 0..4u8 {
+                    let brute = (1..=period).find(|&delay| {
+                        tape.values[(tape0 + period - delay % period) % period] != current
+                    });
+                    assert_eq!(
+                        tape.next_change_delay(tape0, current),
+                        brute,
+                        "period {period} tape0 {tape0} current {current} values {:?}",
+                        tape.values
+                    );
+                }
+            }
+            // Counts and boundaries stay consistent after updates.
+            let mut counts = [0usize; 16];
+            for &value in tape.values.iter() {
+                counts[value as usize] += 1;
+            }
+            assert_eq!(tape.counts, counts);
+            if period > 1 {
+                for boundary in 0..period {
+                    assert_eq!(
+                        tape.boundaries[boundary / 64] >> (boundary % 64) & 1 == 1,
+                        tape.values[boundary] != tape.values[(boundary + period - 1) % period]
+                    );
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod sampled_delay_tests {
+    use super::*;
+
+    #[test]
+    fn sampled_delivery_beyond_scheduler_horizon() {
+        // Delay 100 > scheduler horizon 63: the capped early
+        // wakeup must reschedule, not dedup against itself.
+        let mut sampled = SampledState::new(100, 0, 0);
+        let schedules = sampled.update(15, 0);
+        assert_eq!(schedules.len(), 1);
+        // Sample tick at gen 1, then follow reschedules.
+        let mut tick_gen = 1u64;
+        let mut output = 0;
+        for _ in 0..10 {
+            let (out, schedules) = sampled.tick(15, tick_gen);
+            output = out;
+            if schedules.is_empty() {
+                break;
+            }
+            tick_gen += schedules[0].0 as u64;
+        }
+        assert_eq!(output, 15);
+        assert_eq!(tick_gen, 100);
     }
 }

@@ -51,6 +51,7 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
                 | NodeType::AnalogLut2 { .. }
                 | NodeType::LoopMemory { .. }
                 | NodeType::TypedLut { .. }
+                | NodeType::Adder { .. }
         ) || !node.is_removable()
         {
             continue;
@@ -74,6 +75,7 @@ fn run_iteration(graph: &mut CompileGraph) -> usize {
                 | NodeType::AnalogLut2 { .. }
                 | NodeType::LoopMemory { .. }
                 | NodeType::TypedLut { .. }
+                | NodeType::Adder { .. }
         ) {
             continue;
         }

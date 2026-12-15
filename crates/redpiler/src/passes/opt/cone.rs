@@ -87,6 +87,12 @@ fn node_delay(ty: &NodeType) -> Option<u8> {
             ..
         } => Some(1),
         NodeType::Constant => Some(0),
+        // A torch is a Normal-priority sampled NOT, like a
+        // comparator: admitting it lets address decoders (torch
+        // NOTs feeding comparator ANDNOTs) and ROM OR planes
+        // fold. Repeaters stay excluded: pulse extension and
+        // Higher/High priority break the sampled equivalence.
+        NodeType::Torch => Some(1),
         NodeType::AnalogLut1 {
             delay,
             sampled: true,
@@ -484,6 +490,7 @@ fn try_abstract_cone_ports(
     // reusable value vector: building a hash map per combination
     // dominated compile time for wide cones.
     enum EvalKind {
+        Torch,
         Comparator {
             mode: ComparatorMode,
             far_input: Option<u8>,
@@ -513,6 +520,7 @@ fn try_abstract_cone_ports(
     let mut steps: Vec<EvalStep> = Vec::with_capacity(ordered.len());
     for &idx in &ordered {
         let kind = match &graph[idx].ty {
+            NodeType::Torch => EvalKind::Torch,
             NodeType::Comparator {
                 mode, far_input, ..
             } => EvalKind::Comparator {
@@ -523,6 +531,17 @@ fn try_abstract_cone_ports(
             NodeType::AnalogLut1 { table, .. } => EvalKind::Lut1(*table),
             NodeType::AnalogLut2 { table, .. } => EvalKind::Lut2(table.clone()),
             NodeType::TypedLut { table, inputs, .. } => {
+                // Grouped outputs other than the first carry no
+                // input links; their function is not determined
+                // by this node's edges, so they cannot be cone
+                // interior.
+                let slot_edges = graph
+                    .edges(idx, Direction::Incoming)
+                    .filter(|edge| edge.weight().slot.is_some())
+                    .count();
+                if slot_edges < inputs.len() {
+                    return false;
+                }
                 EvalKind::TypedLut(table.clone(), inputs.clone())
             }
             _ => return false,
@@ -530,6 +549,12 @@ fn try_abstract_cone_ports(
         let mut edges = Vec::new();
         if !matches!(kind, EvalKind::Constant(_)) {
             for edge in graph.edges(idx, Direction::Incoming) {
+                // The backend torch samples its default input
+                // only; a side link into it is not modelled by
+                // the enumeration, so reject conservatively.
+                if matches!(kind, EvalKind::Torch) && edge.weight().ty == LinkType::Side {
+                    return false;
+                }
                 let Some(pos) = input_pos(edge.source()) else {
                     return false;
                 };
@@ -578,6 +603,13 @@ fn try_abstract_cone_ports(
                         }
                     }
                     match kind {
+                        EvalKind::Torch => {
+                            if default_input == 0 {
+                                15
+                            } else {
+                                0
+                            }
+                        }
                         EvalKind::Comparator { mode, far_input } => {
                             let input = match far_input {
                                 Some(far) if default_input < 15 => *far,
@@ -746,7 +778,11 @@ fn try_abstract_cone_ports(
         }
     }
 
-    // Replace: one sampled LUT per output.
+    // Replace: one sampled LUT per output. Typed outputs with
+    // the same delay share a group (shared boundary state; only
+    // the first carries the input links).
+    let group_base = interior.iter().map(|idx| idx.index()).min().unwrap_or(0) as u32;
+    let mut group_carriers: Vec<u8> = Vec::new();
     for plan in plans {
         let initial = {
             let index = if let Some(typed) = &typed {
@@ -769,6 +805,7 @@ fn try_abstract_cone_ports(
                 table: plan.table.clone().into_boxed_slice(),
                 inputs: typed.clone().into_boxed_slice(),
                 delay: plan.delay,
+                group: group_base.wrapping_add(plan.delay as u32).max(1),
             }
         } else if inputs.len() == 1 {
             let mut table = [0u8; 16];
@@ -799,8 +836,11 @@ fn try_abstract_cone_ports(
             annotations: Annotations::default(),
         });
         if typed.is_some() {
-            for (i, &input) in inputs.iter().enumerate() {
-                graph.add_edge(input, lut, CompileLink::typed_input(i as u8));
+            if !group_carriers.contains(&plan.delay) {
+                group_carriers.push(plan.delay);
+                for (i, &input) in inputs.iter().enumerate() {
+                    graph.add_edge(input, lut, CompileLink::typed_input(i as u8));
+                }
             }
         } else {
             graph.add_edge(inputs[0], lut, CompileLink::default(0));
@@ -973,7 +1013,12 @@ fn try_abstract_auto_cones_phase(graph: &mut CompileGraph, limits: LutLimits, bo
             }
             if touches_port
                 || outputs.is_empty()
-                || outputs.len() > if bold { 16 } else { 8 }
+                || outputs.len()
+                    > if bold {
+                        limits.auto_cone_max_outputs
+                    } else {
+                        limits.auto_cone_max_outputs.min(8)
+                    }
                 || component.len() < outputs.len() + 2
                 || inputs.iter().any(|idx| outputs.contains(idx))
             {
@@ -1044,6 +1089,23 @@ fn try_abstract_auto_cones_phase(graph: &mut CompileGraph, limits: LutLimits, bo
             // annotation to suggest them.
             if inputs.is_empty() {
                 continue;
+            }
+            // Profitability gate (automatic cones only; a marked
+            // cone is the user's explicit boundary). Per
+            // input-change wave the interior costs an update plus
+            // a tick per node, while the replacement is one LUT
+            // per output, each receiving the changed input and
+            // ticking when its output moves. A wide, shallow
+            // component (many outputs, little interior) therefore
+            // stays unfolded, while a decoder (deep interior,
+            // many outputs) still passes.
+            {
+                let old_cost = component.len() as u64 * 20;
+                let new_cost =
+                    outputs.len() as u64 * (27 + inputs.len().saturating_sub(1) as u64 * 5);
+                if !limits.profitable(old_cost, new_cost) {
+                    continue;
+                }
             }
             let binary = inputs.iter().all(|idx| {
                 graph[*idx]
@@ -1451,6 +1513,7 @@ mod tests {
                         table,
                         inputs,
                         delay,
+                        ..
                     } => Some((table.clone(), inputs.len(), *delay)),
                     _ => None,
                 })

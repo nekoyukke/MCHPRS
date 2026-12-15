@@ -103,14 +103,33 @@ impl DirectBackend {
                 }
             }
             NodeType::TypedLut { lut_id } => {
-                let (new_strength, schedules) =
-                    self.lut_states.typed_lut[lut_id as usize].tick(self.tick_gen);
+                let output = self.lut_states.typed_lut[lut_id as usize];
+                let (new_strength, schedules) = self.lut_states.typed_lut_groups[output.group]
+                    .tick_pos(output.pos, self.tick_gen);
                 for (delay, priority) in schedules {
                     let node = &mut self.nodes[node_id];
                     schedule_tick(&mut self.scheduler, node_id, node, delay, priority);
                 }
                 if new_strength != self.nodes[node_id].output_power {
                     self.set_node(node_id, new_strength > 0, new_strength);
+                }
+            }
+            NodeType::Adder { adder_id } => {
+                let group = self.lut_states.adder[adder_id as usize].group;
+                let (outputs, schedules) = self.lut_states.adder_groups[group].tick(self.tick_gen);
+                for (node_index, new_strength) in outputs {
+                    let output_id = self.nodes.get(node_index);
+                    if new_strength != self.nodes[output_id].output_power {
+                        self.set_node(output_id, new_strength > 0, new_strength);
+                    }
+                }
+                // Reschedules after setting outputs: a delivery
+                // entry created here must stay behind same-tick
+                // entries the output changes just created (lamp
+                // depower ticks), matching per-output tick order.
+                for (delay, priority) in schedules {
+                    let node = &mut self.nodes[node_id];
+                    schedule_tick(&mut self.scheduler, node_id, node, delay, priority);
                 }
             }
             NodeType::LoopMemory { loop_id } => {
@@ -132,21 +151,33 @@ impl DirectBackend {
                         && self.lut_states.loops[loop_id as usize]
                             .note_write_input(self.tick_gen, input_power)
                     {
-                        self.lut_states.loop_groups[group_index].write(
-                            loop_id as usize,
-                            write_offset,
-                            self.tick_gen,
-                            write_mode,
-                            input_power,
-                            false,
-                        );
-                        for reader_pos in 0..self
-                            .lut_states
-                            .loop_readers
-                            .get(group_index)
-                            .map(Vec::len)
-                            .unwrap_or(0)
-                        {
+                        // A held write whose value every cell
+                        // already satisfies changes nothing: skip
+                        // the tape write and the reader scan, but
+                        // keep ticking (below) so a foreign write
+                        // is forced over on the next arriving
+                        // cell. Readers also only wake when the
+                        // future tape actually changed.
+                        let noop = self.lut_states.loop_groups[group_index]
+                            .held_write_noop(write_mode, input_power);
+                        let changed = !noop
+                            && self.lut_states.loop_groups[group_index].write(
+                                loop_id as usize,
+                                write_offset,
+                                self.tick_gen,
+                                write_mode,
+                                input_power,
+                                false,
+                            );
+                        for reader_pos in 0..if changed {
+                            self.lut_states
+                                .loop_readers
+                                .get(group_index)
+                                .map(Vec::len)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        } {
                             let reader_id = self.lut_states.loop_readers[group_index][reader_pos];
                             let (reader_index, reader_offset) = {
                                 let state = &self.lut_states.loops[reader_id];
@@ -173,14 +204,25 @@ impl DirectBackend {
                             let node = &mut self.nodes[reader];
                             schedule_tick(&mut self.scheduler, reader, node, delay, priority);
                         }
-                        let node = &mut self.nodes[node_id];
-                        schedule_tick(
-                            &mut self.scheduler,
-                            node_id,
-                            node,
-                            1,
-                            mchprs_world::TickPriority::Higher,
-                        );
+                        // A sole writer whose held value every
+                        // cell already satisfies stops ticking:
+                        // rotation preserves that state and no
+                        // foreign write can break it, so the
+                        // next event is its own input changing
+                        // (the update path re-arms it). With
+                        // other writers it keeps ticking so a
+                        // foreign write is forced over on the
+                        // next arriving cell.
+                        if !(noop && self.lut_states.loop_groups[group_index].writers <= 1) {
+                            let node = &mut self.nodes[node_id];
+                            schedule_tick(
+                                &mut self.scheduler,
+                                node_id,
+                                node,
+                                1,
+                                mchprs_world::TickPriority::Higher,
+                            );
+                        }
                     }
                     return;
                 }

@@ -62,7 +62,7 @@ impl<W: World> Pass<W> for AnalogLut {
             for i in 0..graph.node_bound() {
                 let idx = NodeIdx::new(i);
                 if graph.contains_node(idx) {
-                    folded += try_fold_source(graph, idx);
+                    folded += try_fold_source(graph, idx, limits);
                 }
             }
             total_folded += folded;
@@ -167,7 +167,7 @@ fn candidate(graph: &CompileGraph, source: NodeIdx, idx: NodeIdx) -> Option<Cand
 
 /// Try to fold the repeater layer fed by `source`. Returns the number of
 /// repeater nodes removed.
-fn try_fold_source(graph: &mut CompileGraph, source: NodeIdx) -> usize {
+fn try_fold_source(graph: &mut CompileGraph, source: NodeIdx, limits: crate::LutLimits) -> usize {
     // Unique outgoing neighbours that are candidate repeaters.
     let mut neighbour_indices: Vec<NodeIdx> =
         graph.neighbors(source, Direction::Outgoing).collect();
@@ -224,6 +224,21 @@ fn try_fold_source(graph: &mut CompileGraph, source: NodeIdx) -> usize {
     // Only fold when it strictly reduces the node count.
     if candidates.len() <= groups.len() {
         return 0;
+    }
+    // Profitability gate: per source-change wave the layer costs
+    // roughly a notify plus a tick chance per repeater plus sink
+    // notifications, while each folded group costs a mask update
+    // plus up to two staged ticks. A two-repeater layer folded
+    // into one LUT raises the unit cost without dropping events,
+    // so it stays unfolded; the intended missing-tooth column
+    // (ten repeaters, one group) passes easily.
+    {
+        let sink_edges: usize = candidates.iter().map(|cand| cand.outputs.len()).sum();
+        let old_cost = candidates.len() as u64 * 15 + sink_edges as u64 * 5;
+        let new_cost = groups.len() as u64 * 50;
+        if !limits.profitable(old_cost, new_cost) {
+            return 0;
+        }
     }
 
     for (target, ty, group) in groups {
@@ -618,7 +633,10 @@ mod tests {
     fn complete_analog_repeater_folds_to_identity() {
         let distances: Vec<u8> = (0..15).collect();
         let (mut graph, source, _sink) = analog_layer(9, &distances);
-        assert_eq!(try_fold_source(&mut graph, source), 15);
+        assert_eq!(
+            try_fold_source(&mut graph, source, crate::LutLimits::default()),
+            15
+        );
         assert_eq!(repeater_count(&graph), 0);
         let tables = lut_tables(&graph);
         assert_eq!(tables.len(), 1);
@@ -631,7 +649,10 @@ mod tests {
         // Distance 7 missing: f(8) drops to 7, everything else is identity.
         let distances: Vec<u8> = (0..15).filter(|&d| d != 7).collect();
         let (mut graph, source, _sink) = analog_layer(9, &distances);
-        assert_eq!(try_fold_source(&mut graph, source), 14);
+        assert_eq!(
+            try_fold_source(&mut graph, source, crate::LutLimits::default()),
+            14
+        );
         assert_eq!(repeater_count(&graph), 0);
         let tables = lut_tables(&graph);
         assert_eq!(tables.len(), 1);
@@ -655,7 +676,10 @@ mod tests {
                 graph.add_edge(repeater, lamp, CompileLink::default(0));
             }
         }
-        assert_eq!(try_fold_source(&mut graph, source), 15);
+        assert_eq!(
+            try_fold_source(&mut graph, source, crate::LutLimits::default()),
+            15
+        );
         assert_eq!(repeater_count(&graph), 0);
         let tables = lut_tables(&graph);
         assert_eq!(tables.len(), 2);
@@ -679,7 +703,10 @@ mod tests {
             .find(|&idx| matches!(graph[idx].ty, NodeType::Repeater { .. }))
             .unwrap();
         graph[repeater].state = NodeState::repeater(false, false);
-        assert_eq!(try_fold_source(&mut graph, source), 0);
+        assert_eq!(
+            try_fold_source(&mut graph, source, crate::LutLimits::default()),
+            0
+        );
         assert_eq!(repeater_count(&graph), 15);
     }
 
@@ -695,7 +722,10 @@ mod tests {
             .unwrap();
         graph.add_edge(lever, repeater, CompileLink::side(0));
         // The other 14 still fold; the locked one remains.
-        assert_eq!(try_fold_source(&mut graph, source), 14);
+        assert_eq!(
+            try_fold_source(&mut graph, source, crate::LutLimits::default()),
+            14
+        );
         assert_eq!(repeater_count(&graph), 1);
         assert_eq!(lut_tables(&graph).len(), 1);
     }
@@ -710,7 +740,10 @@ mod tests {
             .collect();
         let distances: Vec<u8> = contributions.iter().map(|(d, _)| *d).collect();
         let (mut graph, source, _sink) = analog_layer(0, &distances);
-        assert_eq!(try_fold_source(&mut graph, source), contributions.len());
+        assert_eq!(
+            try_fold_source(&mut graph, source, crate::LutLimits::default()),
+            contributions.len()
+        );
         let table = lut_tables(&graph)[0];
 
         // Deterministic pseudo-random source sequence.

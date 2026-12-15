@@ -163,6 +163,12 @@ pub enum NodeType {
         table: Box<[u8]>,
         inputs: Box<[TypedInput]>,
         delay: u8,
+        /// Outputs of one multi-output cone share a group (same
+        /// inputs and delay, different tables); only the first
+        /// output carries the typed input links, so an input
+        /// change costs one boundary update for the whole cone
+        /// instead of one per output. 0 = ungrouped.
+        group: u32,
     },
     /// A read or write port of a loop memory: a ring of delay-1
     /// repeaters or comparators whose slot pattern rotates by one
@@ -199,6 +205,93 @@ pub enum NodeType {
         /// bit flips once per lap of the physical ring.
         invert_period: u16,
     },
+    /// One output bit of a marker-delimited adder/subtractor
+    /// folded by formula (no table). Inputs arrive on typed slot
+    /// links: slots `0..width` are A bits (LSB first),
+    /// `width..2*width` are B bits, slot `2*width` is carry/borrow
+    /// in. `output_bit < width` selects a sum/difference bit,
+    /// `output_bit == width` selects carry/borrow out. Each input
+    /// has its own arrival delay (`input_delays[slot]`, the
+    /// longest path from that input to this output in the
+    /// original circuit); the backend keeps a per-input history
+    /// buffer so an input change becomes effective for this
+    /// output exactly that many ticks later. The guarantee is
+    /// settled-state: once inputs have been stable for the
+    /// maximum delay, the output equals the formula, exactly as
+    /// the original circuit's output does then (verified by full
+    /// enumeration at compile time). Intermediate glitches of
+    /// the original (e.g. a carry-cancel adder's data-dependent
+    /// carry timing) are not reproduced.
+    Adder {
+        width: u8,
+        mode: AdderMode,
+        output_bit: u8,
+        /// Outputs of one folded adder share a group; only the
+        /// `output_bit == 0` node carries the typed input links
+        /// (the backend state is shared, so per-output input
+        /// duplication would multiply update cost by the width).
+        group: u32,
+        input_delays: Box<[u8]>,
+    },
+}
+
+/// Which arithmetic an `Adder` node evaluates. `cin` is carry-in
+/// for `Add`, borrow-in for `SubBorrow`, and the inverted borrow
+/// (carry) convention for `SubCarry`, where the circuit computes
+/// `A + !B + cin` and carry-out is 1 exactly when no borrow
+/// occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdderMode {
+    Add,
+    SubBorrow,
+    SubCarry,
+}
+
+impl AdderMode {
+    pub fn code(self) -> u32 {
+        match self {
+            AdderMode::Add => 0,
+            AdderMode::SubBorrow => 1,
+            AdderMode::SubCarry => 2,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<AdderMode> {
+        Some(match code {
+            0 => AdderMode::Add,
+            1 => AdderMode::SubBorrow,
+            2 => AdderMode::SubCarry,
+            _ => return None,
+        })
+    }
+
+    /// Evaluate the full result: returns `(sum, carry_out)` with
+    /// `sum` masked to `width` bits.
+    pub fn evaluate(self, width: u8, a: u32, b: u32, cin: bool) -> (u32, bool) {
+        let mask = if width >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << width) - 1
+        };
+        let (a, b) = (a & mask, b & mask);
+        match self {
+            AdderMode::Add => {
+                let total = a as u64 + b as u64 + cin as u64;
+                ((total as u32) & mask, total > mask as u64)
+            }
+            AdderMode::SubBorrow => {
+                let subtrahend = b as u64 + cin as u64;
+                (
+                    (a as u64).wrapping_sub(subtrahend) as u32 & mask,
+                    (a as u64) < subtrahend,
+                )
+            }
+            AdderMode::SubCarry => {
+                let total = a as u64 + (!b & mask) as u64 + cin as u64;
+                ((total as u32) & mask, total > mask as u64)
+            }
+        }
+    }
 }
 
 /// How a loop-memory write port merges its input into the tape
@@ -440,6 +533,7 @@ impl NodeType {
                 table,
                 inputs,
                 delay,
+                ..
             } => {
                 (3..=8).contains(&inputs.len())
                     && *delay >= 1
@@ -449,6 +543,17 @@ impl NodeType {
                         .try_fold(1usize, |acc, input| acc.checked_mul(input.groups as usize))
                         .is_some_and(|entries| entries == table.len() && entries <= 4096)
                     && table.iter().all(|value| *value <= 15)
+            }
+            NodeType::Adder {
+                width,
+                output_bit,
+                input_delays,
+                ..
+            } => {
+                (1..=16).contains(width)
+                    && *output_bit <= *width
+                    && input_delays.len() == 2 * *width as usize + 1
+                    && input_delays.iter().all(|delay| *delay >= 1)
             }
             _ => true,
         }
@@ -499,6 +604,7 @@ impl NodeType {
                     })
             }
             NodeType::TypedLut { table, .. } => table.iter().all(|v| *v == 0 || *v == 15),
+            NodeType::Adder { .. } => true,
             NodeType::LoopMemory {
                 slots, transform, ..
             } => {

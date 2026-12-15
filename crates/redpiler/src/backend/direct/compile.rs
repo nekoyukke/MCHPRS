@@ -43,13 +43,13 @@ fn compile_node(
     let mut default_input_power = 0u8;
     let mut side_input_power = 0u8;
     let mut side_inputs = NodeInput { ss_counts: [0; 16] };
-    let mut typed_strengths = [0u8; 8];
+    let mut typed_strengths = [0u8; 33];
     for edge in graph.edges(node_idx, Direction::Incoming) {
         let weight = edge.weight();
         if let Some(slot) = weight.slot {
             // TypedLut input: the source strength, read through
             // the input partition by the runtime state.
-            typed_strengths[slot.min(7) as usize] =
+            typed_strengths[slot.min(32) as usize] =
                 graph[edge.source()].state.output_strength.min(15);
             continue;
         }
@@ -110,6 +110,7 @@ fn compile_node(
             CNodeType::AnalogLut2 { .. } => 12,
             CNodeType::LoopMemory { .. } => 13,
             CNodeType::TypedLut { .. } => 14,
+            CNodeType::Adder { .. } => 15,
         }
     }
     let fwd_link_range = if node.ty != CNodeType::Constant {
@@ -220,15 +221,42 @@ fn compile_node(
             table,
             inputs,
             delay,
+            group,
         } => {
+            let has_inputs = graph
+                .edges(node_idx, Direction::Incoming)
+                .any(|edge| edge.weight().slot.is_some());
             let lut_id = lut_states.push_typed_lut(
                 table.clone(),
                 inputs.clone(),
                 *delay,
-                &typed_strengths,
+                *group,
+                has_inputs.then_some(&typed_strengths[..]),
                 node.state.output_strength.min(15),
+                nodes_map[&node_idx],
             );
             NodeType::TypedLut { lut_id }
+        }
+        CNodeType::Adder {
+            width,
+            mode,
+            output_bit,
+            group,
+            input_delays,
+        } => {
+            let has_inputs = graph
+                .edges(node_idx, Direction::Incoming)
+                .any(|edge| edge.weight().slot.is_some());
+            let adder_id = lut_states.push_adder(
+                *width,
+                *mode,
+                *output_bit,
+                *group,
+                input_delays.clone(),
+                has_inputs.then_some(&typed_strengths[..]),
+                nodes_map[&node_idx],
+            );
+            NodeType::Adder { adder_id }
         }
         CNodeType::LoopMemory {
             slots,
@@ -376,7 +404,9 @@ pub fn compile(
     backend.nodes = Nodes::new(nodes);
     backend.lut_states.loop_readers = vec![Vec::new(); backend.lut_states.loop_groups.len()];
     for (loop_id, state) in backend.lut_states.loops.iter().enumerate() {
-        if !state.is_write() {
+        if state.is_write() {
+            backend.lut_states.loop_groups[state.group].writers += 1;
+        } else {
             backend.lut_states.loop_readers[state.group].push(loop_id);
         }
     }
@@ -407,7 +437,12 @@ pub fn compile(
                 })
             }
             NodeType::TypedLut { lut_id } => {
-                Some(backend.lut_states.typed_lut[lut_id as usize].function_output())
+                let output = backend.lut_states.typed_lut[lut_id as usize];
+                Some(backend.lut_states.typed_lut_groups[output.group].function_output(output.pos))
+            }
+            NodeType::Adder { adder_id } => {
+                let output = backend.lut_states.adder[adder_id as usize];
+                Some(backend.lut_states.adder_groups[output.group].function_output(output.bit))
             }
             _ => None,
         };
@@ -421,7 +456,7 @@ pub fn compile(
                 NodeType::AnalogLut2 { lut_id } => {
                     backend.lut_states.lut2[lut_id as usize].is_sampled()
                 }
-                NodeType::TypedLut { .. } => true,
+                NodeType::TypedLut { .. } | NodeType::Adder { .. } => true,
                 _ => false,
             };
             let priority = if sampled {
@@ -477,7 +512,7 @@ pub fn compile(
     for (loop_id, group_index, write_offset, write_mode, input) in held_writes {
         backend.lut_states.loops[loop_id].note_write_input(0, input);
         backend.lut_states.loops[loop_id].set_current_input(input);
-        backend.lut_states.loop_groups[group_index].write(
+        let _ = backend.lut_states.loop_groups[group_index].write(
             loop_id,
             write_offset,
             0,

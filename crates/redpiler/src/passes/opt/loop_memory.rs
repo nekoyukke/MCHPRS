@@ -61,7 +61,7 @@ use crate::compile_graph::{
     NodeIdx, NodeState, NodeType,
 };
 use crate::passes::{AnalysisInfos, Pass};
-use crate::{CompilerInput, CompilerOptions};
+use crate::{CompilerInput, CompilerOptions, LutLimits};
 use mchprs_blocks::blocks::ComparatorMode;
 use mchprs_world::World;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -73,15 +73,17 @@ impl<W: World> Pass<W> for LoopMemory {
     fn run_pass(
         &self,
         graph: &mut CompileGraph,
-        _: &CompilerOptions,
+        options: &CompilerOptions,
         _: &CompilerInput<'_, W>,
         _: &mut AnalysisInfos,
     ) {
+        let limits = options.lut_limits.sanitized();
         let mut total = 0;
         // Rings that fail validation are excluded and the search
         // continues, so one malformed ring does not block others.
         let mut excluded: Vec<Vec<NodeIdx>> = Vec::new();
-        while try_fold_ring(graph, &mut excluded) || try_fold_comparator_ring(graph, &mut excluded)
+        while try_fold_ring(graph, &mut excluded, limits)
+            || try_fold_comparator_ring(graph, &mut excluded, limits)
         {
             total += 1;
         }
@@ -207,6 +209,7 @@ struct Write {
 
 /// Replace a validated ring by read/write ports sharing one group.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn emit_ports(
     graph: &mut CompileGraph,
     ring: &[NodeIdx],
@@ -216,11 +219,52 @@ fn emit_ports(
     writes: Vec<Write>,
     comparator: bool,
     invert_period: u16,
+    limits: LutLimits,
 ) -> bool {
     // Offsets are u16 in the port type; larger rings stay unfolded.
     if taps.is_empty() || taps.len() + writes.len() >= ring.len() || ring.len() > u16::MAX as usize
     {
         return false;
+    }
+    // Profitability gate. A ring's own cost per tick is its
+    // mismatches (elements out of rotation tick and notify);
+    // write ports additionally inject transitions that then
+    // circulate, so a large ring with writes gets expensive
+    // upstream even when its current pattern is quiet. The
+    // folded cost is reader wakeups (each boundary passes each
+    // reader once per period, at a much higher unit cost than a
+    // repeater tick) plus write ports ticking while held. A
+    // quiet small ring with many taps or a held write therefore
+    // stays unfolded: measured, a 16-ring and a 100-ring with
+    // 8 taps both lost several-fold in dense/stable activity,
+    // while transition-rich memory rings and large rings win.
+    {
+        let period = slots.len().max(1) as u64;
+        let mismatches = (0..slots.len())
+            .filter(|&i| {
+                slots[i] != transform[slots[(i + slots.len() - 1) % slots.len()].min(15) as usize]
+            })
+            .count() as u64;
+        let max_run = {
+            let mut best = 1usize;
+            let mut run = 1usize;
+            for i in 1..slots.len() * 2 {
+                if slots[i % slots.len()] == slots[(i - 1) % slots.len()] {
+                    run += 1;
+                    best = best.max(run.min(slots.len()));
+                } else {
+                    run = 1;
+                }
+            }
+            best
+        };
+        let old_cost = mismatches * 12 + writes.len() as u64 * period.min(256) / 4;
+        let reader_wakes = taps.len() as u64 * mismatches * 60 / period;
+        let rechecks = if max_run > 63 { taps.len() as u64 } else { 0 };
+        let new_cost = reader_wakes + rechecks + writes.len() as u64 * 40;
+        if !limits.profitable(old_cost, new_cost) {
+            return false;
+        }
     }
     // Bit 31 marks pass-generated groups; bit 30 marks comparator
     // rings (their tick priority is Normal, unlike repeaters).
@@ -304,19 +348,23 @@ fn collect_taps(graph: &CompileGraph, ring: &[NodeIdx]) -> Option<Vec<Tap>> {
 }
 
 /// Find and fold one repeater ring (with optional write ports).
-fn try_fold_ring(graph: &mut CompileGraph, excluded: &mut Vec<Vec<NodeIdx>>) -> bool {
+fn try_fold_ring(
+    graph: &mut CompileGraph,
+    excluded: &mut Vec<Vec<NodeIdx>>,
+    limits: LutLimits,
+) -> bool {
     loop {
         let Some(ring) = find_cycle(graph, ring_successor, excluded) else {
             return false;
         };
-        if try_fold_ring_inner(graph, &ring) {
+        if try_fold_ring_inner(graph, &ring, limits) {
             return true;
         }
         excluded.push(ring);
     }
 }
 
-fn try_fold_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) -> bool {
+fn try_fold_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx], limits: LutLimits) -> bool {
     let ring = ring.to_vec();
     let ring = &ring;
     let period = ring.len();
@@ -464,6 +512,7 @@ fn try_fold_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) -> bool {
         writes,
         false,
         if inverting { period as u16 } else { 0 },
+        limits,
     )
 }
 
@@ -717,19 +766,27 @@ fn comparator_element(
 }
 
 /// Find and fold one comparator ring with a uniform transform.
-fn try_fold_comparator_ring(graph: &mut CompileGraph, excluded: &mut Vec<Vec<NodeIdx>>) -> bool {
+fn try_fold_comparator_ring(
+    graph: &mut CompileGraph,
+    excluded: &mut Vec<Vec<NodeIdx>>,
+    limits: LutLimits,
+) -> bool {
     loop {
         let Some(ring) = find_comparator_cycle(graph, excluded) else {
             return false;
         };
-        if try_fold_comparator_ring_inner(graph, &ring) {
+        if try_fold_comparator_ring_inner(graph, &ring, limits) {
             return true;
         }
         excluded.push(ring);
     }
 }
 
-fn try_fold_comparator_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) -> bool {
+fn try_fold_comparator_ring_inner(
+    graph: &mut CompileGraph,
+    ring: &[NodeIdx],
+    limits: LutLimits,
+) -> bool {
     let ring = ring.to_vec();
     let ring = &ring;
     let period = ring.len();
@@ -804,6 +861,7 @@ fn try_fold_comparator_ring_inner(graph: &mut CompileGraph, ring: &[NodeIdx]) ->
         writes,
         true,
         0,
+        limits,
     )
 }
 
@@ -871,9 +929,57 @@ mod tests {
     }
 
     #[test]
+    fn profitability_gate_rejects_quiet_many_tap_ring() {
+        // 16-ring, half/half pattern (2 mismatches), 8 taps and a
+        // write lever: measured several-fold slower folded, so
+        // the default gate rejects it; disabling the gate (the
+        // server-config sentinel) folds it again.
+        let pattern: Vec<bool> = (0..16).map(|i| i < 8).collect();
+        let build = || {
+            let (mut graph, _lamp) = ring(&pattern);
+            let repeaters: Vec<NodeIdx> = graph
+                .node_indices()
+                .filter(|idx| matches!(graph[*idx].ty, NodeType::Repeater { .. }))
+                .collect();
+            for repeater in repeaters.iter().step_by(2).skip(1) {
+                let lamp = graph.add_node(node(
+                    NodeType::Lamp,
+                    NodeState::simple(graph[*repeater].state.powered),
+                ));
+                graph.add_edge(*repeater, lamp, CompileLink::default(0));
+            }
+            let lever = graph.add_node(node(NodeType::Lever, NodeState::simple(false)));
+            graph.add_edge(lever, repeaters[0], CompileLink::default(0));
+            graph
+        };
+        let mut graph = build();
+        assert!(!try_fold_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits::default()
+        ));
+        let mut graph = build();
+        assert!(try_fold_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
     fn repeater_ring_folds_to_read_port() {
         let (mut graph, _lamp) = ring(&[true, false, false, true]);
-        assert!(try_fold_ring(&mut graph, &mut Vec::new()));
+        assert!(try_fold_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
         let loops = loop_ports(&graph);
         assert_eq!(loops.len(), 1);
         assert_eq!(&*loops[0].0, &[15, 0, 0, 15]);
@@ -898,7 +1004,14 @@ mod tests {
             .find(|idx| matches!(graph[*idx].ty, NodeType::Repeater { .. }))
             .unwrap();
         graph.add_edge(lever, repeater, CompileLink::default(0));
-        assert!(try_fold_ring(&mut graph, &mut Vec::new()));
+        assert!(try_fold_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
         let loops = loop_ports(&graph);
         assert_eq!(loops.len(), 2);
         assert_eq!(loops.iter().filter(|port| port.2.is_some()).count(), 1);
@@ -926,7 +1039,14 @@ mod tests {
         for idx in graph.node_indices().collect::<Vec<_>>() {
             graph[idx].state.pending_tick = false;
         }
-        assert!(!try_fold_ring(&mut graph, &mut Vec::new()));
+        assert!(!try_fold_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
     }
 
     #[test]
@@ -963,7 +1083,14 @@ mod tests {
             graph.add_edge(constant, *comparator, CompileLink::side(0));
         }
         graph.add_edge(comparators[0], lamp, CompileLink::default(0));
-        assert!(try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+        assert!(try_fold_comparator_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
         let loops = loop_ports(&graph);
         assert_eq!(loops.len(), 1);
         assert_eq!(&*loops[0].0, &[15, 14, 13, 12]);
@@ -999,7 +1126,14 @@ mod tests {
         }
         graph.add_edge(lever, comparators[0], CompileLink::side(0));
         graph.add_edge(comparators[0], lamp, CompileLink::default(0));
-        assert!(!try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+        assert!(!try_fold_comparator_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
     }
 
     /// Mixed ring R,R,T with pattern 1,1,0 (one mismatch at
@@ -1040,7 +1174,14 @@ mod tests {
     #[test]
     fn not_ring_folds_with_doubled_period() {
         let mut graph = not_ring(&[false, false, true], &[true, true, false]);
-        assert!(try_fold_ring(&mut graph, &mut Vec::new()));
+        assert!(try_fold_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
         let loops = loop_ports(&graph);
         assert_eq!(loops.len(), 1);
         // Gauge c = [0,0,1]: E = [1,1,1, 0,0,0] in strengths.
@@ -1053,7 +1194,14 @@ mod tests {
         // R,T,R,T pattern 1,0,1,0 is fully consistent but has an
         // even torch count: no gauge transform, no fold.
         let mut graph = not_ring(&[false, true, false, true], &[true, false, true, false]);
-        assert!(!try_fold_ring(&mut graph, &mut Vec::new()));
+        assert!(!try_fold_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
     }
 
     /// Identity compare ring with the given outputs, pending
@@ -1112,7 +1260,14 @@ mod tests {
     fn comparator_ring_multi_transition_folds_with_comparator_taps() {
         // Three transitions, mismatches at 0/3/6, none adjacent.
         let mut graph = comparator_ring(&[7, 7, 7, 10, 10, 10, 2, 2, 2, 2], None);
-        assert!(try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+        assert!(try_fold_comparator_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
         let loops = loop_ports(&graph);
         assert_eq!(loops.len(), 2);
         assert_eq!(&*loops[0].0, &[7, 7, 7, 10, 10, 10, 2, 2, 2, 2]);
@@ -1123,13 +1278,27 @@ mod tests {
         // Alternating pattern: every mismatch is adjacent to the
         // next, so sequential ticking is queue-order dependent.
         let mut graph = comparator_ring(&[7, 10, 7, 10], None);
-        assert!(!try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+        assert!(!try_fold_comparator_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
     }
 
     #[test]
     fn comparator_ring_spurious_pending_is_not_folded() {
         let mut graph = comparator_ring(&[7, 7, 7, 10, 10, 10, 2, 2, 2, 2], Some(1));
-        assert!(!try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+        assert!(!try_fold_comparator_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
     }
 
     #[test]
@@ -1160,7 +1329,14 @@ mod tests {
         }
         graph.add_edge(lever, comparators[0], CompileLink::side(0));
         graph.add_edge(comparators[1], lamp, CompileLink::default(0));
-        assert!(try_fold_comparator_ring(&mut graph, &mut Vec::new()));
+        assert!(try_fold_comparator_ring(
+            &mut graph,
+            &mut Vec::new(),
+            LutLimits {
+                profit_min_saving_per_mille: usize::MAX,
+                ..Default::default()
+            }
+        ));
         let modes: Vec<LoopWriteMode> = graph
             .all_node_weights()
             .filter_map(|node| match &node.ty {

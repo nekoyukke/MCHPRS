@@ -309,12 +309,14 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
             table,
             inputs: typed_inputs,
             delay,
+            group,
         } => {
             write!(
                 f,
-                "typed_lut {}, delay {}, inputs {}, ",
+                "typed_lut {}, delay {}, {}, inputs {}, ",
                 node.state.output_strength,
                 (*delay).max(1),
+                group,
                 typed_inputs.len()
             )?;
             dump_ss_list(f, table)?;
@@ -331,6 +333,44 @@ fn dump_node(f: &mut impl fmt::Write, ctx: &FmtContext<'_>) -> fmt::Result {
                 .collect();
             slot_edges.sort_by_key(|edge| edge.weight().slot.unwrap());
             write!(f, ", [")?;
+            for (i, edge) in slot_edges.iter().enumerate() {
+                if i != 0 {
+                    write!(f, ", ")?;
+                }
+                dump_node_name(f, ctx, edge.source())?;
+                write!(f, ":0")?;
+            }
+            write!(f, "]")
+        }
+        NodeType::Adder {
+            width,
+            mode,
+            output_bit,
+            group,
+            input_delays,
+        } => {
+            write!(
+                f,
+                "adder {}, {}, {}, {}, {}, [",
+                node.state.output_strength,
+                width,
+                mode.code(),
+                output_bit,
+                group
+            )?;
+            for (i, delay) in input_delays.iter().enumerate() {
+                if i != 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", delay)?;
+            }
+            let mut slot_edges: Vec<_> = ctx
+                .graph
+                .edges(ctx.node_idx, Direction::Incoming)
+                .filter(|edge| edge.weight().slot.is_some())
+                .collect();
+            slot_edges.sort_by_key(|edge| edge.weight().slot.unwrap());
+            write!(f, "], [")?;
             for (i, edge) in slot_edges.iter().enumerate() {
                 if i != 0 {
                     write!(f, ", ")?;
@@ -484,6 +524,7 @@ enum ComponentType {
     LoopMemory,
     TypedLut,
     BoolLut,
+    Adder,
 }
 
 impl ComponentType {
@@ -828,6 +869,7 @@ impl<'a> Lexer<'a> {
             "loop_memory" => TokenType::ComponentType(ComponentType::LoopMemory),
             "typed_lut" => TokenType::ComponentType(ComponentType::TypedLut),
             "bool_lut" => TokenType::ComponentType(ComponentType::BoolLut),
+            "adder" => TokenType::ComponentType(ComponentType::Adder),
             "contrib" => TokenType::Contrib,
             "port" => TokenType::Port,
             "table" => TokenType::Table,
@@ -1600,6 +1642,13 @@ impl Parser {
                 self.expect_token(&[TokenType::Delay])?;
                 let delay = self.expect_delay()?;
                 self.expect_token(&[TokenType::Comma])?;
+                let group = if legacy_bool {
+                    0
+                } else {
+                    let (_, group) = self.expect_int()?;
+                    self.expect_token(&[TokenType::Comma])?;
+                    group
+                };
                 self.expect_token(&[TokenType::Inputs])?;
                 let (inputs_token, input_count) = self.expect_int()?;
                 if !(3..=8).contains(&input_count) {
@@ -1647,7 +1696,9 @@ impl Parser {
                 };
                 self.expect_token(&[TokenType::Comma])?;
                 let mut inputs = self.parse_input_list(LinkType::Default)?;
-                if inputs.len() != input_count as usize
+                // Grouped outputs other than the first carry no
+                // input links (shared boundary state).
+                if !(inputs.is_empty() || inputs.len() == input_count as usize)
                     || inputs.iter().any(|input| input.link.ss != 0)
                 {
                     return Err(RILParserError::new(
@@ -1666,6 +1717,90 @@ impl Parser {
                         table,
                         inputs: typed_inputs,
                         delay,
+                        group,
+                    },
+                }
+            }
+            ComponentType::Adder => {
+                let output_strength = self.expect_ss()?;
+                self.expect_token(&[TokenType::Comma])?;
+                let (width_token, width) = self.expect_int()?;
+                if !(1..=16).contains(&width) {
+                    return Err(RILParserError::new(
+                        width_token.pos,
+                        "adder width must be between 1 and 16",
+                    ));
+                }
+                self.expect_token(&[TokenType::Comma])?;
+                let (mode_token, mode_code) = self.expect_int()?;
+                let Some(mode) = crate::compile_graph::AdderMode::from_code(mode_code) else {
+                    return Err(RILParserError::new(mode_token.pos, "adder mode invalid"));
+                };
+                self.expect_token(&[TokenType::Comma])?;
+                let (bit_token, output_bit) = self.expect_int()?;
+                if output_bit > width {
+                    return Err(RILParserError::new(
+                        bit_token.pos,
+                        "adder output bit out of range",
+                    ));
+                }
+                self.expect_token(&[TokenType::Comma])?;
+                let (_, group) = self.expect_int()?;
+                self.expect_token(&[TokenType::Comma])?;
+                self.expect_token(&[TokenType::LeftBracket])?;
+                let mut input_delays: Vec<u8> = Vec::new();
+                loop {
+                    if input_delays.len() >= 33 {
+                        return Err(RILParserError::new(
+                            self.tokens.peek().map(|token| token.pos).unwrap_or(0),
+                            "adder delay list too large",
+                        ));
+                    }
+                    let (token, value) = self.expect_int()?;
+                    if !(1..=255).contains(&value) {
+                        return Err(RILParserError::new(
+                            token.pos,
+                            "adder input delay must be between 1 and 255",
+                        ));
+                    }
+                    input_delays.push(value as u8);
+                    let comma_or_bracket =
+                        self.expect_token(&[TokenType::Comma, TokenType::RightBracket])?;
+                    if comma_or_bracket.ty == TokenType::RightBracket {
+                        break;
+                    }
+                }
+                if input_delays.len() != 2 * width as usize + 1 {
+                    return Err(RILParserError::new(
+                        width_token.pos,
+                        "adder delay list must have 2*width+1 entries",
+                    ));
+                }
+                self.expect_token(&[TokenType::Comma])?;
+                let mut inputs = self.parse_input_list(LinkType::Default)?;
+                // Only the bit-0 output carries the typed input
+                // links; sibling outputs have an empty list.
+                if !(inputs.is_empty() || inputs.len() == input_delays.len())
+                    || inputs.iter().any(|input| input.link.ss != 0)
+                {
+                    return Err(RILParserError::new(
+                        width_token.pos,
+                        "adder input list must match the slot count with weight 0",
+                    ));
+                }
+                for (slot, input) in inputs.iter_mut().enumerate() {
+                    input.link = CompileLink::typed_input(slot as u8);
+                }
+                ast::Component {
+                    name,
+                    inputs,
+                    node_state: NodeState::comparator(output_strength > 0, output_strength),
+                    node_ty: NodeType::Adder {
+                        width: width as u8,
+                        mode,
+                        output_bit: output_bit as u8,
+                        group,
+                        input_delays: input_delays.into_boxed_slice(),
                     },
                 }
             }
