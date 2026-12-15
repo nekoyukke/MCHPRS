@@ -1415,6 +1415,8 @@ mod cpu_tests {
         UpstreamOpt,
         Abstract,
         AbstractJit,
+        AbstractJitForced,
+        UpstreamJitForced,
     }
 
     pub struct BuiltCpu {
@@ -1450,7 +1452,10 @@ mod cpu_tests {
             let mut infos = AnalysisInfos::default();
             DedupLinks.run_pass(&mut graph, &options, &input, &mut infos);
             ConstantFold.run_pass(&mut graph, &options, &input, &mut infos);
-            if matches!(config, Config::Abstract | Config::AbstractJit) {
+            if matches!(
+                config,
+                Config::Abstract | Config::AbstractJit | Config::AbstractJitForced
+            ) {
                 AnalogLut.run_pass(&mut graph, &options, &input, &mut infos);
                 ConeAbstract.run_pass(&mut graph, &options, &input, &mut infos);
                 LoopMemory.run_pass(&mut graph, &options, &input, &mut infos);
@@ -1470,11 +1475,33 @@ mod cpu_tests {
             },
             jit: crate::JitConfig {
                 enabled: config == Config::AbstractJit,
+                max_nodes: if matches!(
+                    config,
+                    Config::AbstractJitForced | Config::UpstreamJitForced
+                ) {
+                    4096
+                } else {
+                    crate::JitConfig::default().max_nodes
+                },
+                segment_size: if matches!(
+                    config,
+                    Config::AbstractJitForced | Config::UpstreamJitForced
+                ) {
+                    256
+                } else {
+                    crate::JitConfig::default().segment_size
+                },
                 ..Default::default()
             },
             ..Default::default()
         };
-        let backend = compile_backend(graph, circuit.ticks, &options);
+        let mut backend = compile_backend(graph, circuit.ticks, &options);
+        if matches!(
+            config,
+            Config::AbstractJitForced | Config::UpstreamJitForced
+        ) {
+            backend.jit_force_compile_sync();
+        }
         let out_ids = circuit
             .out_lamps
             .map(|pos| *backend.pos_map.get(&pos).expect("out lamp survived passes"));
@@ -1581,7 +1608,14 @@ mod cpu_tests {
             Config::UpstreamOpt,
             Config::Abstract,
             Config::AbstractJit,
+            Config::AbstractJitForced,
+            Config::UpstreamJitForced,
         ] {
+            if let Ok(only) = std::env::var("PERF_ONLY")
+                && !only.split(',').any(|name| name == format!("{config:?}"))
+            {
+                continue;
+            }
             let mut built = build(&words, config, false, true);
             let result = run(&mut built, 200_000);
             eprintln!(
@@ -1821,7 +1855,14 @@ mod cpu_tests {
             Config::UpstreamOpt,
             Config::Abstract,
             Config::AbstractJit,
+            Config::AbstractJitForced,
+            Config::UpstreamJitForced,
         ] {
+            if let Ok(only) = std::env::var("PERF_ONLY")
+                && !only.split(',').any(|name| name == format!("{config:?}"))
+            {
+                continue;
+            }
             // Warmup.
             {
                 let mut built = build(&words, config, false, false);
@@ -1888,12 +1929,17 @@ mod cpu_tests {
                 .map(|(n, c)| format!("{n}={c}"))
                 .collect::<Vec<_>>()
                 .join(" ");
+            let (cb_tick, cb_notify, cb_eval, cb_grow) = built.backend.jit_callback_counts();
             eprintln!(
-                "bench {name} {config:?} nodes={nodes} links={links} compile={compile_med:.2?} ticks={ticks_run} tick_total={tick_med:.2?} ns/tick={:.0} rtps={:.0} jit_nodes={} jit_compile={:?}",
+                "bench {name} {config:?} nodes={nodes} links={links} compile={compile_med:.2?} ticks={ticks_run} tick_total={tick_med:.2?} ns/tick={:.0} rtps={:.0} jit_nodes={} jit_compile={:?} cb/tick tick={:.2} notify={:.2} eval={:.2} grow={:.3}",
                 tick_med.as_nanos() as f64 / ticks_run as f64,
                 ticks_run as f64 / tick_med.as_secs_f64(),
                 built.backend.jit_segment_nodes(),
-                built.backend.jit_compile_time()
+                built.backend.jit_compile_time(),
+                cb_tick as f64 / ticks_run as f64,
+                cb_notify as f64 / ticks_run as f64,
+                cb_eval as f64 / ticks_run as f64,
+                cb_grow as f64 / ticks_run as f64
             );
             eprintln!(
                 "stats {name} {config:?} working_set={}B lut_state={}B sched={}B kinds[{node_kinds}] tick_nodes/tick={:.1} [{}] updates/tick={:.1} [{}] notif/tick={:.1} sched_push/tick={:.1} sched_pop/tick={:.1}",

@@ -313,6 +313,9 @@ pub fn compile(
     backend.profiling = options.profiling.sanitized();
     backend.jit_config = options.jit.sanitized();
     backend.jit_segments = None;
+    backend.jit_slot_array = None;
+    backend.jit_shadows.clear();
+    backend.scheduler.jit_slots = 0;
     backend.jit_ctx = 0;
     backend.jit_pending = None;
     backend.jit_phase = 0;
@@ -329,13 +332,14 @@ pub fn compile(
         for node in graph.node_indices() {
             for edge in graph.edges(node, Direction::Outgoing) {
                 let weight = edge.weight();
-                if weight.slot.is_none() {
-                    predecessors[nodes_map[&edge.target()]].push((
-                        nodes_map[&node],
-                        weight.ss,
-                        weight.ty == LinkType::Side,
-                    ));
-                }
+                // Typed edges included: segment growth and the
+                // density gate should see typed inputs as
+                // incident edges too.
+                predecessors[nodes_map[&edge.target()]].push((
+                    nodes_map[&node],
+                    weight.ss,
+                    weight.ty == LinkType::Side,
+                ));
             }
         }
         predecessors

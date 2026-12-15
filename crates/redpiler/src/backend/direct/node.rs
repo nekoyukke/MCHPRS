@@ -885,6 +885,34 @@ impl SampledState {
     }
 }
 
+/// Point-in-time copy of a sampled LUT's mutable state, used
+/// to seed the JIT shadow state at segment installation. The
+/// shadow is authoritative while segments are installed
+/// (every update/tick path routes natively); the Rust state
+/// is only read again after a reset discards both.
+#[derive(Debug, Clone)]
+pub struct SampledSnapshot {
+    pub delay: u8,
+    pub queue: Vec<(u64, u8)>,
+    pub last_sampled_output: u8,
+    pub output: u8,
+    pub sample_due: Option<u32>,
+    pub book_scheduled: Option<(u64, u8)>,
+}
+
+impl SampledState {
+    fn snapshot(&self) -> SampledSnapshot {
+        SampledSnapshot {
+            delay: self.delay,
+            queue: self.queue.iter().copied().collect(),
+            last_sampled_output: self.last_sampled_output,
+            output: self.output,
+            sample_due: self.sample_due,
+            book_scheduled: self.book.scheduled,
+        }
+    }
+}
+
 /// Mask of thresholds `t` in `0..15` with `input > t`.
 fn above_mask_15(input: u8) -> u32 {
     (1u32 << input.min(15)) - 1
@@ -1091,6 +1119,14 @@ impl LutState {
 
     pub fn is_sampled(&self) -> bool {
         self.sampled.is_some()
+    }
+
+    /// Sampled table + state snapshot for JIT compilation, if
+    /// this instance runs sampled semantics.
+    pub fn sampled_jit(&self) -> Option<([u8; 16], SampledSnapshot)> {
+        self.sampled
+            .as_ref()
+            .map(|sampled| (self.def.table, sampled.snapshot()))
     }
 
     /// Record the compile-time correction tick (due generation 1)
@@ -1510,6 +1546,20 @@ impl Lut2State {
         self.sampled.is_some()
     }
 
+    /// Sampled table (materialized from the formula when
+    /// needed) + state snapshot for JIT compilation.
+    pub fn sampled_jit(&self) -> Option<([u8; 256], SampledSnapshot)> {
+        self.sampled.as_ref().map(|sampled| {
+            let mut table = [0u8; 256];
+            for a in 0..16u8 {
+                for b in 0..16u8 {
+                    table[a as usize * 16 + b as usize] = self.function_output(a, b);
+                }
+            }
+            (table, sampled.snapshot())
+        })
+    }
+
     pub fn note_correction_tick(&mut self, priority: TickPriority) {
         self.note_external_tick(1, priority);
     }
@@ -1711,6 +1761,38 @@ impl TypedLutState {
 
     pub fn function_output(&self) -> u8 {
         self.def.table[self.index]
+    }
+
+    pub fn inputs_len(&self) -> usize {
+        self.def.inputs.len()
+    }
+
+    /// Definition + state snapshot for JIT compilation:
+    /// (table, per-slot group_of, strides, sampled state,
+    /// current groups, current index).
+    #[allow(clippy::type_complexity)]
+    pub fn typed_jit(
+        &self,
+    ) -> (
+        Vec<u8>,
+        Vec<[u8; 16]>,
+        Vec<u32>,
+        SampledSnapshot,
+        Vec<u8>,
+        usize,
+    ) {
+        (
+            self.def.table.to_vec(),
+            self.def.inputs.iter().map(|input| input.group_of).collect(),
+            self.def
+                .strides
+                .iter()
+                .map(|stride| *stride as u32)
+                .collect(),
+            self.sampled.snapshot(),
+            self.groups.to_vec(),
+            self.index,
+        )
     }
 
     pub fn update(&mut self, slot: u8, strength: u8, tick_gen: u64) -> Schedules {

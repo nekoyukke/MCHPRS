@@ -1367,6 +1367,140 @@ fn fuzz_comparator_rings_equivalence() {
     }
 }
 
+/// Sampled LUTs (lut1/lut2/typed) chained with comparators,
+/// repeaters, lamps and one staged LUT that must stay
+/// interpreted, so JIT equivalence covers shadow-state
+/// sampling, delivery queues, typed slot updates and the
+/// segment boundary around them. Declared outputs sometimes
+/// disagree with the function, exercising the compile-time
+/// correction tick through the shadow.
+fn gen_sampled_luts(rng: &mut Rng) -> Circuit {
+    use crate::compile_graph::{Lut1Stage, TypedInput};
+    let mut graph = CompileGraph::default();
+    let a_out = rng.ss();
+    let b_out = rng.ss();
+    let a = graph.add_node(comparator(ComparatorMode::Compare, a_out));
+    let b = graph.add_node(comparator(ComparatorMode::Compare, b_out));
+    let lever = graph.add_node(node(CompileNodeType::Lever, NodeState::simple(false)));
+
+    // Sampled Lut1 with a random table.
+    let mut table1 = [0u8; 16];
+    for entry in table1.iter_mut() {
+        *entry = rng.ss();
+    }
+    let lut1_declared = if rng.coin() {
+        table1[a_out as usize]
+    } else {
+        rng.ss()
+    };
+    let lut1 = graph.add_node(node(
+        CompileNodeType::AnalogLut1 {
+            table: table1,
+            stages: Vec::new(),
+            delay: 1 + rng.below(5) as u8,
+            sampled: true,
+        },
+        NodeState::ss(lut1_declared),
+    ));
+    graph.add_edge(a, lut1, CompileLink::default(rng.below(3) as u8));
+
+    // Sampled Lut2 from a and b (side), plus lut1 into a
+    // comparator sink and lamp.
+    let (ca, cb) = (1 + rng.below(7), rng.below(7));
+    let mut table2 = Box::new([0u8; 256]);
+    for x in 0..16usize {
+        for y in 0..16usize {
+            table2[x * 16 + y] = ((x as u64 * ca + y as u64 * cb) % 16) as u8;
+        }
+    }
+    let lut2_declared = if rng.coin() {
+        table2[a_out as usize * 16 + b_out as usize]
+    } else {
+        rng.ss()
+    };
+    let lut2 = graph.add_node(node(
+        CompileNodeType::AnalogLut2 {
+            table: table2,
+            stages: Vec::new(),
+            delay: 1 + rng.below(6) as u8,
+            sampled: true,
+        },
+        NodeState::ss(lut2_declared),
+    ));
+    graph.add_edge(a, lut2, CompileLink::default(0));
+    graph.add_edge(b, lut2, CompileLink::side(rng.below(3) as u8));
+
+    // Typed LUT over a, b and lut1 (bool partitions).
+    let mut typed_table = vec![0u8; 8];
+    for entry in typed_table.iter_mut() {
+        *entry = if rng.coin() { 15 } else { rng.ss() };
+    }
+    let typed_index =
+        (a_out > 0) as usize | ((b_out > 0) as usize) << 1 | ((lut1_declared > 0) as usize) << 2;
+    let typed_declared = if rng.coin() {
+        typed_table[typed_index]
+    } else {
+        rng.ss()
+    };
+    let typed = graph.add_node(node(
+        CompileNodeType::TypedLut {
+            table: typed_table.into_boxed_slice(),
+            inputs: vec![TypedInput::bool(), TypedInput::bool(), TypedInput::bool()]
+                .into_boxed_slice(),
+            delay: 1 + rng.below(4) as u8,
+        },
+        NodeState::ss(typed_declared),
+    ));
+    graph.add_edge(a, typed, CompileLink::typed_input(0));
+    graph.add_edge(b, typed, CompileLink::typed_input(1));
+    graph.add_edge(lut1, typed, CompileLink::typed_input(2));
+    graph.add_edge(lever, typed, CompileLink::default(0));
+
+    // Staged (interpreted) identity Lut1 from b.
+    let mut per_threshold = [0u8; 15];
+    for d in 0..15u8 {
+        per_threshold[d as usize] = d + 1;
+    }
+    let mut identity = [0u8; 16];
+    for (x, entry) in identity.iter_mut().enumerate() {
+        *entry = x as u8;
+    }
+    let staged = graph.add_node(node(
+        CompileNodeType::AnalogLut1 {
+            table: identity,
+            stages: vec![Lut1Stage {
+                base: 0,
+                contributions: per_threshold,
+                decay: 0,
+            }],
+            delay: 1,
+            sampled: false,
+        },
+        NodeState::ss(b_out),
+    ));
+    graph.add_edge(b, staged, CompileLink::default(0));
+
+    // Sinks: comparator + lamps + repeater chain.
+    let sink = graph.add_node(comparator(ComparatorMode::Subtract, 0));
+    graph.add_edge(lut2, sink, CompileLink::default(0));
+    graph.add_edge(staged, sink, CompileLink::side(0));
+    let lamp = graph.add_node(node(CompileNodeType::Lamp, NodeState::simple(false)));
+    graph.add_edge(sink, lamp, CompileLink::default(0));
+    graph.add_edge(typed, lamp, CompileLink::default(0));
+    let rep = graph.add_node(repeater(false));
+    graph.add_edge(lut1, rep, CompileLink::default(0));
+    let lamp2 = graph.add_node(node(CompileNodeType::Lamp, NodeState::simple(false)));
+    graph.add_edge(rep, lamp2, CompileLink::default(0));
+    graph.add_edge(lut2, lamp2, CompileLink::default(2));
+
+    Circuit {
+        graph,
+        sources: vec![a, b, lever],
+        sinks: vec![lamp, lamp2],
+        ticks: Vec::new(),
+    }
+}
+
 /// JIT equivalence: same circuit compiled twice without
 /// abstraction, one backend with the JIT cluster forced on
 /// (every eligible node), compared on every node's output and
@@ -1448,12 +1582,22 @@ fn check_jit_equivalence<F: Fn(&mut Rng) -> Circuit>(seed: u64, ticks: usize, bu
 
 #[test]
 fn fuzz_jit_equivalence() {
+    // Long horizon first: scheduler-slot rotation bugs only
+    // surface after the 64-queue position wraps, which a
+    // 40-tick run cannot see.
+    for seed in 0..30u64 {
+        check_jit_equivalence(0x177_0000 + seed, 200, gen_mixed);
+        check_jit_equivalence(0x17c_0000 + seed, 200, gen_sampled_luts);
+        check_jit_equivalence(0x179_0000 + seed, 200, gen_ring);
+        check_jit_equivalence(0x17a_0000 + seed, 200, gen_not_ring);
+    }
     for seed in 0..300u64 {
         check_jit_equivalence(0x177_0000 + seed, 40, gen_mixed);
         check_jit_equivalence(0x178_0000 + seed, 40, gen_comparator_ring);
         check_jit_equivalence(0x179_0000 + seed, 40, gen_ring);
         check_jit_equivalence(0x17a_0000 + seed, 40, gen_not_ring);
         check_jit_equivalence(0x17b_0000 + seed, 40, gen_facing_diode);
+        check_jit_equivalence(0x17c_0000 + seed, 40, gen_sampled_luts);
     }
 }
 
@@ -1578,6 +1722,8 @@ fn perf_measurements() {
         AbstractRelaxed,
         AbstractJit,
         UpstreamJit,
+        AbstractJitForced,
+        UpstreamJitForced,
     }
     impl Config {
         fn name(self) -> &'static str {
@@ -1588,6 +1734,8 @@ fn perf_measurements() {
                 Config::AbstractRelaxed => "abstract-relaxed",
                 Config::AbstractJit => "abstract-jit",
                 Config::UpstreamJit => "upstream-jit",
+                Config::AbstractJitForced => "abstract-jit-forced",
+                Config::UpstreamJitForced => "upstream-jit-forced",
             }
         }
     }
@@ -1674,7 +1822,10 @@ fn perf_measurements() {
             ConstantFold.run_pass(graph, &options, &input, &mut infos);
             if matches!(
                 config,
-                Config::Abstract | Config::AbstractRelaxed | Config::AbstractJit
+                Config::Abstract
+                    | Config::AbstractRelaxed
+                    | Config::AbstractJit
+                    | Config::AbstractJitForced
             ) {
                 AnalogLut.run_pass(graph, &options, &input, &mut infos);
                 ConeAbstract.run_pass(graph, &options, &input, &mut infos);
@@ -1704,6 +1855,24 @@ fn perf_measurements() {
                     enabled: matches!(config, Config::AbstractJit | Config::UpstreamJit),
                     window_ticks: 500,
                     hot_rate_per_1000: 100,
+                    // Forced configs bypass the gates to measure
+                    // the ceiling: every eligible node compiles.
+                    max_nodes: if matches!(
+                        config,
+                        Config::AbstractJitForced | Config::UpstreamJitForced
+                    ) {
+                        4096
+                    } else {
+                        crate::JitConfig::default().max_nodes
+                    },
+                    segment_size: if matches!(
+                        config,
+                        Config::AbstractJitForced | Config::UpstreamJitForced
+                    ) {
+                        256
+                    } else {
+                        crate::JitConfig::default().segment_size
+                    },
                     ..Default::default()
                 },
                 // Profiling on for the breakdown/hot-cold lines;
@@ -1723,6 +1892,12 @@ fn perf_measurements() {
             .map(|idx| order.iter().position(|i| i == idx).unwrap())
             .collect();
         let sinks = sinks.iter().map(|&i| backend.nodes.get(i)).collect();
+        if matches!(
+            config,
+            Config::AbstractJitForced | Config::UpstreamJitForced
+        ) {
+            backend.jit_force_compile_sync();
+        }
         let def_stats = backend.lut_states.def_stats();
         Built {
             backend,
@@ -1778,7 +1953,17 @@ fn perf_measurements() {
                 Config::AbstractRelaxed,
                 Config::AbstractJit,
                 Config::UpstreamJit,
+                Config::AbstractJitForced,
+                Config::UpstreamJitForced,
             ] {
+                // PERF_ONLY=<comma-separated config names> runs
+                // only those configs (sink check then compares
+                // within the subset).
+                if let Ok(only) = std::env::var("PERF_ONLY")
+                    && !only.split(',').any(|name| name == config.name())
+                {
+                    continue;
+                }
                 // Warmup (also absorbs first-touch allocation).
                 let mut warm = build(build_circuit(), config);
                 run_ticks(&mut warm, activity, ticks / 10);
@@ -1884,8 +2069,9 @@ fn perf_measurements() {
                     }
                 }
                 let tick_med = median(tick_times);
+                let (cb_tick, cb_notify, cb_eval, cb_grow) = check.backend.jit_callback_counts();
                 eprintln!(
-                    "perf {name} {} {} nodes={nodes} links={links} compile={:.2?} ticks={ticks} tick_total={:.2?} ns/tick={:.0} jit_nodes={} jit_compile={:?} lut_defs(l1 {}/{}, l2 {}/{}, typed {}/{}) def_bytes shared={} unshared={}",
+                    "perf {name} {} {} nodes={nodes} links={links} compile={:.2?} ticks={ticks} tick_total={:.2?} ns/tick={:.0} jit_nodes={} jit_compile={:?} cb/tick tick={:.2} notify={:.2} eval={:.2} grow={:.3} lut_defs(l1 {}/{}, l2 {}/{}, typed {}/{}) def_bytes shared={} unshared={}",
                     activity.name(),
                     config.name(),
                     median(compile_times),
@@ -1893,6 +2079,10 @@ fn perf_measurements() {
                     tick_med.as_nanos() as f64 / ticks as f64,
                     check.backend.jit_segment_nodes(),
                     check.backend.jit_compile_time(),
+                    cb_tick as f64 / ticks as f64,
+                    cb_notify as f64 / ticks as f64,
+                    cb_eval as f64 / ticks as f64,
+                    cb_grow as f64 / ticks as f64,
                     def_stats.lut1_instances,
                     def_stats.lut1_unique,
                     def_stats.lut2_instances,
