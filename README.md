@@ -170,6 +170,12 @@ Redpiler の最適化は部品グラフの局所整理が中心で、形が少�
   `redpiler_jit_min_tick_events_per_1000`（64000）、
   `redpiler_jit_compile_budget_ms`（2000）で調整できます
   （不正値は丸め、プレイヤーフラグなし）。
+- 自由運転ループ: publishは変更セクションだけを送り、tick lagは
+  `free_run_max_lag_ms`（既定100、0で旧挙動）まで保持して
+  batchが育つようにしています。batch目標時間は
+  `free_run_batch_ms`（既定0=world send interval、上限50ms）で
+  調整できます（どちらも不正値は丸め）。実サーバ自由運転では
+  実在CPUで `/rtps 400000` 上限に到達します。
 
 ## 制限・残課題
 

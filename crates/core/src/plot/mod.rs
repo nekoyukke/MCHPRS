@@ -109,6 +109,22 @@ pub struct PlotWorld {
     world_send_rate: WorldSendRate,
     pending_block_entities: FxHashMap<BlockPos, CBlockEntityData>,
     pending_sounds: FxHashMap<BlockPos, CSoundEffect>,
+    /// Sections with unpublished block changes, as
+    /// `chunk_index * PLOT_SECTIONS + section_y`. Publishing iterates
+    /// only these instead of scanning every chunk/section of the plot
+    /// (1024 chunks x 24 sections) on every world send.
+    dirty_sections: Vec<u32>,
+    dirty_section_flags: Vec<bool>,
+}
+
+impl PlotWorld {
+    fn mark_dirty_section(&mut self, chunk_index: usize, section_y: usize) {
+        let id = chunk_index * PLOT_SECTIONS + section_y;
+        if id < self.dirty_section_flags.len() && !self.dirty_section_flags[id] {
+            self.dirty_section_flags[id] = true;
+            self.dirty_sections.push(id as u32);
+        }
+    }
 }
 
 impl PlotWorld {
@@ -152,13 +168,18 @@ impl World for PlotWorld {
             return false;
         }
 
+        let section_y = (pos.y >> 4) as usize;
         let chunk = &mut self.chunks[chunk_index];
-        chunk.set_block(
+        let changed = chunk.set_block(
             (pos.x & 0xF) as u32,
             pos.y as u32,
             (pos.z & 0xF) as u32,
             block,
-        )
+        );
+        if changed {
+            self.mark_dirty_section(chunk_index, section_y);
+        }
+        changed
     }
 
     /// Returns the block state id of the block at `pos`
@@ -262,14 +283,26 @@ impl World for PlotWorld {
     }
 
     fn flush_block_changes(&mut self) {
-        for packet in self.chunks.iter_mut().flat_map(|c| c.multi_blocks()) {
-            let encoded = packet.encode();
-            for player in &self.packet_senders {
-                player.send_packet(&encoded);
+        // Only sections that actually changed since the last publish.
+        // Sections changed through a path that bypasses
+        // `set_block_raw` would be missed here, so every world write
+        // must go through it (paste/worldedit/redpiler all do).
+        let dirty = std::mem::take(&mut self.dirty_sections);
+        for id in dirty {
+            let id = id as usize;
+            if id < self.dirty_section_flags.len() {
+                self.dirty_section_flags[id] = false;
             }
-        }
-        for chunk in &mut self.chunks {
-            chunk.reset_multi_blocks();
+            let (chunk_index, section_y) = (id / PLOT_SECTIONS, id % PLOT_SECTIONS);
+            if let Some(chunk) = self.chunks.get_mut(chunk_index) {
+                if let Some(packet) = chunk.multi_block_section(section_y) {
+                    let encoded = packet.encode();
+                    for player in &self.packet_senders {
+                        player.send_packet(&encoded);
+                    }
+                }
+                chunk.reset_multi_blocks();
+            }
         }
         for (_, block_entity) in self.pending_block_entities.drain() {
             let encoded = block_entity.encode();
@@ -1071,7 +1104,10 @@ impl Plot {
                 Duration::try_from_secs_f64(1.0 / f64::from(self.world.world_send_rate.0))
                     .unwrap_or(Duration::MAX);
 
-            let batch_interval = world_send_interval.min(Duration::from_millis(50));
+            let batch_interval = match CONFIG.free_run_batch_ms.clamp(0, 100) {
+                0 => world_send_interval.min(Duration::from_millis(50)),
+                ms => Duration::from_millis(ms as u64),
+            };
             let max_batch_size = match self.last_nspt {
                 Some(Duration::ZERO) | None => 1,
                 Some(last_nspt) => {
@@ -1090,10 +1126,22 @@ impl Plot {
                         .max(Duration::from_nanos(1));
                     self.lag_time += now - self.last_update_time;
                     let ticks_behind = self.lag_time.as_nanos() / dur_per_tick.as_nanos();
-                    self.lag_time = Duration::from_nanos(
-                        (self.lag_time.as_nanos() % dur_per_tick.as_nanos()) as u64,
-                    );
-                    ticks_behind.min(u128::from(max_batch_size)) as u32
+                    let batch = ticks_behind.min(u128::from(max_batch_size)) as u32;
+                    // Keep the lag we could not run yet (up to the
+                    // configured cap) instead of discarding it. The
+                    // old code kept only the sub-tick remainder, so a
+                    // loop that was behind stayed behind with small
+                    // batches: batch size was set by the loop period,
+                    // and per-batch flush/publish overhead was never
+                    // amortized. With lag retained, the batch grows
+                    // to the batch interval and the overhead is
+                    // spread over many more ticks. The cap bounds
+                    // catch-up bursts after a stall.
+                    let max_lag =
+                        Duration::from_millis(CONFIG.free_run_max_lag_ms.clamp(0, 1000) as u64);
+                    let consumed = dur_per_tick * batch;
+                    self.lag_time = (self.lag_time - consumed).min(max_lag);
+                    batch
                 }
                 Tps::Unlimited => max_batch_size,
                 _ => 0,
@@ -1231,6 +1279,8 @@ impl Plot {
             world_send_rate: plot_data.world_send_rate,
             pending_block_entities: FxHashMap::default(),
             pending_sounds: FxHashMap::default(),
+            dirty_sections: Vec::new(),
+            dirty_section_flags: vec![false; NUM_CHUNKS * PLOT_SECTIONS],
         };
         let tps = plot_data.tps;
         Plot {

@@ -1,4 +1,4 @@
-use super::{Plot, PlotWorld, PLOT_WIDTH};
+use super::{Plot, PlotWorld, NUM_CHUNKS, PLOT_SECTIONS, PLOT_WIDTH};
 use anyhow::{Context, Result};
 use mchprs_save_data::plot_data::{ChunkData, PlotData, Tps, WorldSendRate};
 use std::path::Path;
@@ -54,6 +54,8 @@ static EMPTY_PLOT: LazyLock<PlotData> = LazyLock::new(|| {
             world_send_rate: WorldSendRate::default(),
             pending_block_entities: Default::default(),
             pending_sounds: Default::default(),
+            dirty_sections: Vec::new(),
+            dirty_section_flags: vec![false; NUM_CHUNKS * PLOT_SECTIONS],
         };
         let chunk_data: Vec<ChunkData> = world.chunks.iter_mut().map(ChunkData::new).collect();
         PlotData {

@@ -137,6 +137,19 @@ gen_config! {
     redpiler_jit_coverage_per_mille: i64 = 600,
     redpiler_jit_min_tick_events_per_1000: i64 = 64000,
     redpiler_jit_compile_budget_ms: i64 = 2000,
+    // Free-running loop pacing. `free_run_batch_ms` is the target
+    // duration of one tick batch when running at high rtps; 0 keeps
+    // the world-send interval (capped at 50ms). Larger batches
+    // amortize flush/publish/player-update overhead but delay lamp
+    // updates by up to the batch duration. Clamped to 0..=100.
+    free_run_batch_ms: i64 = 0,
+    // How much tick lag may accumulate before it is discarded.
+    // Keeping lag lets the batch grow to the batch interval when the
+    // loop is behind, instead of discarding the excess every update
+    // and staying stuck with small batches whose flush overhead
+    // dominates. 0 restores the old discard-excess behavior.
+    // Clamped to 0..=1000.
+    free_run_max_lag_ms: i64 = 100,
     velocity: Option<VelocityConfig> = None,
     autosave_interval_seconds: i64 = 0
 }

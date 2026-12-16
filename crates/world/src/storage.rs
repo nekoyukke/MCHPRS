@@ -257,6 +257,10 @@ pub struct ChunkSection {
     #[cfg(feature = "networking")]
     multi_block: CUpdateSectionBlocks,
     changed_blocks: Option<Box<[i16; 16 * 16 * 16]>>,
+    /// Indices into `changed_blocks` that hold a value, in first-change
+    /// order. Lets flush/publish iterate only changed positions instead
+    /// of scanning all 4096 entries of every changed section.
+    changed_indices: Vec<u16>,
 }
 
 impl ChunkSection {
@@ -279,6 +283,7 @@ impl ChunkSection {
                 records: Vec::new(),
             },
             changed_blocks: None,
+            changed_indices: Vec::new(),
         }
     }
 
@@ -308,6 +313,9 @@ impl ChunkSection {
             let changed_blocks = self
                 .changed_blocks
                 .get_or_insert_with(|| Box::new([-1; 16 * 16 * 16]));
+            if changed_blocks[idx] < 0 {
+                self.changed_indices.push(idx as u16);
+            }
             changed_blocks[idx] = block as i16;
         }
         changed
@@ -352,9 +360,10 @@ impl ChunkSection {
 
     fn flush(&mut self) {
         if let Some(changed_blocks) = &self.changed_blocks {
-            for (i, block) in changed_blocks.iter().copied().enumerate() {
+            for &i in &self.changed_indices {
+                let block = changed_blocks[i as usize];
                 if block >= 0 {
-                    self.buffer.set_entry(i, block as u32);
+                    self.buffer.set_entry(i as usize, block as u32);
                 }
             }
         }
@@ -370,7 +379,9 @@ impl ChunkSection {
         self.multi_block.chunk_y = chunk_y;
         self.multi_block.chunk_z = chunk_z;
         if let Some(changed_blocks) = &self.changed_blocks {
-            for (i, block) in changed_blocks.iter().copied().enumerate() {
+            for &i in &self.changed_indices {
+                let i = i as usize;
+                let block = changed_blocks[i];
                 if block >= 0 {
                     self.buffer.set_entry(i, block as u32);
                     self.multi_block.records.push(CUpdateSectionBlocksRecord {
@@ -383,6 +394,7 @@ impl ChunkSection {
             }
         }
         self.changed_blocks = None;
+        self.changed_indices.clear();
         &self.multi_block
     }
 }
@@ -400,6 +412,7 @@ impl Default for ChunkSection {
                 records: Vec::new(),
             },
             changed_blocks: None,
+            changed_indices: Vec::new(),
         }
     }
 }
@@ -544,6 +557,22 @@ impl Chunk {
             z,
             block_entities: FxHashMap::default(),
         }
+    }
+
+    pub fn section_changed(&self, section_y: usize) -> bool {
+        self.sections
+            .get(section_y)
+            .is_some_and(|section| section.changed())
+    }
+
+    /// Publish one section's changes, if any. Returns the packet to send.
+    #[cfg(feature = "networking")]
+    pub fn multi_block_section(&mut self, section_y: usize) -> Option<&CUpdateSectionBlocks> {
+        let (x, z) = (self.x, self.z);
+        let section = self.sections.get_mut(section_y)?;
+        section
+            .changed()
+            .then(move || section.multi_block(x, section_y as u32, z))
     }
 
     #[cfg(feature = "networking")]
